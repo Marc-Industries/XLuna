@@ -1,0 +1,521 @@
+#include "luna_auth_store.h"
+#include "json.h"
+#include "mbedtls/gcm.h"
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+#ifdef _XBOX
+#include "platform.h"
+
+extern "C" {
+	BOOL XeKeysObfuscate(DWORD ObfKey, const BYTE* pbInp1, DWORD cbInp1, BYTE* pbOut, DWORD* pcbOut);
+	BOOL XeKeysUnObfuscate(DWORD ObfKey, const BYTE* pbInp1, DWORD cbInp1, BYTE* pbOut, DWORD* pcbOut);
+}
+#endif
+
+namespace {
+
+const char AUTH_MAGIC[4] = { 'X', 'L', 'N', 'A' };
+const unsigned char AUTH_VERSION = 1;
+const unsigned char AUTH_RESERVED = 0;
+
+const size_t HEADER_LEN = 8;
+const size_t AES_KEY_LEN = 32;
+const size_t NONCE_LEN = 12;
+const size_t CIPHER_LEN_BYTES = 4;
+const size_t TAG_LEN = 16;
+const size_t MAX_WRAPPED_KEY_LEN = 256;
+const size_t MAX_PLAINTEXT_LEN = 256 * 1024;
+const size_t MAX_BLOB_LEN = HEADER_LEN + MAX_WRAPPED_KEY_LEN + NONCE_LEN + CIPHER_LEN_BYTES + MAX_PLAINTEXT_LEN + TAG_LEN;
+
+#ifdef _XBOX
+const DWORD XBOX_OBF_KEY_CONSOLE = 1;
+const char* AUTH_PATH = "game:\\luna_auth.bin";
+const char* AUTH_TEMP_PATH = "game:\\luna_auth.bin.tmp";
+#endif
+
+void WipeMemory(void* p, size_t n) {
+	if (!p || n == 0)
+		return;
+	volatile unsigned char* v = (volatile unsigned char*)p;
+	for (size_t i = 0; i < n; i++)
+		v[i] = 0;
+}
+
+void WipeString(std::string& s) {
+	if (!s.empty())
+		WipeMemory(&s[0], s.size());
+	s.clear();
+}
+
+void WriteBE16(unsigned char* out, uint16_t value) {
+	out[0] = (unsigned char)((value >> 8) & 0xFF);
+	out[1] = (unsigned char)(value & 0xFF);
+}
+
+void WriteBE32(unsigned char* out, uint32_t value) {
+	out[0] = (unsigned char)((value >> 24) & 0xFF);
+	out[1] = (unsigned char)((value >> 16) & 0xFF);
+	out[2] = (unsigned char)((value >> 8) & 0xFF);
+	out[3] = (unsigned char)(value & 0xFF);
+}
+
+uint16_t ReadBE16(const unsigned char* in) {
+	return (uint16_t)(((uint16_t)in[0] << 8) | (uint16_t)in[1]);
+}
+
+uint32_t ReadBE32(const unsigned char* in) {
+	return ((uint32_t)in[0] << 24) |
+		((uint32_t)in[1] << 16) |
+		((uint32_t)in[2] << 8) |
+		(uint32_t)in[3];
+}
+
+void AppendMember(std::string& out, const char* key, const std::string& value, bool& first) {
+	if (!first)
+		out += ",";
+	first = false;
+	out += JsonQuote(key);
+	out += ":";
+	out += JsonQuote(value);
+}
+
+#ifdef _XBOX
+bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
+	unsigned char* out, size_t outCap, size_t& outLen) {
+	(void)context;
+	if (!key || keyLen != AES_KEY_LEN || !out || outCap < 128)
+		return false;
+
+	DWORD wrappedLen = (DWORD)outCap;
+	if (!XeKeysObfuscate(XBOX_OBF_KEY_CONSOLE, key, (DWORD)keyLen, out, &wrappedLen))
+		return false;
+	if (wrappedLen == 0 || wrappedLen > outCap) {
+		WipeMemory(out, outCap);
+		return false;
+	}
+
+	// Verify round-trip unwrap before trusting the wrapped key on disk.
+	unsigned char check[128];
+	DWORD checkLen = sizeof(check);
+	BOOL ok = XeKeysUnObfuscate(XBOX_OBF_KEY_CONSOLE, out, wrappedLen, check, &checkLen);
+	bool valid = ok && checkLen == keyLen && memcmp(check, key, keyLen) == 0;
+	WipeMemory(check, sizeof(check));
+	if (!valid) {
+		WipeMemory(out, wrappedLen);
+		return false;
+	}
+
+	outLen = (size_t)wrappedLen;
+	return true;
+}
+
+bool XboxUnwrapKey(void* context, const unsigned char* wrapped, size_t wrappedLen,
+	unsigned char* out, size_t outCap, size_t& outLen) {
+	(void)context;
+	if (!wrapped || wrappedLen == 0 || !out || outCap < AES_KEY_LEN)
+		return false;
+
+	unsigned char temp[128];
+	DWORD tempLen = sizeof(temp);
+	BOOL ok = XeKeysUnObfuscate(XBOX_OBF_KEY_CONSOLE, wrapped, (DWORD)wrappedLen, temp, &tempLen);
+	bool valid = ok && tempLen == AES_KEY_LEN && tempLen <= outCap;
+	if (valid) {
+		memcpy(out, temp, tempLen);
+		outLen = (size_t)tempLen;
+	}
+	WipeMemory(temp, sizeof(temp));
+	return valid;
+}
+
+LunaKeyWrapper MakeXboxKeyWrapper() {
+	LunaKeyWrapper wrapper;
+	wrapper.context = NULL;
+	wrapper.wrap = XboxWrapKey;
+	wrapper.unwrap = XboxUnwrapKey;
+	return wrapper;
+}
+#endif
+
+}  // namespace
+
+std::string LunaSerializeAccount(const LunaAccount& account) {
+	std::string out = "{";
+	bool first = true;
+	AppendMember(out, "country", account.market.country, first);
+	AppendMember(out, "serial", account.serial, first);
+	AppendMember(out, "deviceSerial", account.deviceSerial, first);
+	AppendMember(out, "sessionId", account.sessionId, first);
+	AppendMember(out, "tdi", account.tdi, first);
+	AppendMember(out, "customerName", account.customerName, first);
+	AppendMember(out, "refreshToken", account.refreshToken, first);
+
+	out += ",\"cookies\":[";
+	for (size_t i = 0; i < account.cookies.size(); i++) {
+		if (i > 0)
+			out += ",";
+		const LunaCookie& c = account.cookies[i];
+		out += "{\"name\":";
+		out += JsonQuote(c.name);
+		out += ",\"value\":";
+		out += JsonQuote(c.value);
+		out += ",\"domain\":";
+		out += JsonQuote(c.domain);
+		out += ",\"path\":";
+		out += JsonQuote(c.path);
+		out += "}";
+	}
+	out += "]}";
+	return out;
+}
+
+bool LunaDeserializeAccount(const std::string& json, LunaAccount& account) {
+	if (json.empty())
+		return false;
+
+	Json* root = JsonParse(json);
+	if (!root)
+		return false;
+	if (root->type != JSON_OBJECT) {
+		JsonFree(root);
+		return false;
+	}
+
+	LunaAccount parsed;
+	std::string country = JsonString(root, "country", "");
+	parsed.market = country.empty() ? LunaDefaultMarket() : LunaFindMarket(country);
+	parsed.serial = JsonString(root, "serial", "");
+	parsed.deviceSerial = JsonString(root, "deviceSerial", "");
+	parsed.sessionId = JsonString(root, "sessionId", "");
+	parsed.tdi = JsonString(root, "tdi", "");
+	parsed.customerName = JsonString(root, "customerName", "");
+	parsed.refreshToken = JsonString(root, "refreshToken", "");
+
+	Json* cookiesNode = JsonGet(root, "cookies");
+	if (cookiesNode) {
+		if (cookiesNode->type != JSON_ARRAY) {
+			JsonFree(root);
+			return false;
+		}
+		for (Json* item = cookiesNode->child; item; item = item->next) {
+			if (item->type != JSON_OBJECT) {
+				JsonFree(root);
+				return false;
+			}
+			std::string name = JsonString(item, "name", "");
+			if (name.empty())
+				continue;
+			LunaCookie cookie;
+			cookie.name = name;
+			cookie.value = JsonString(item, "value", "");
+			cookie.domain = JsonString(item, "domain", "");
+			cookie.path = JsonString(item, "path", "/");
+			parsed.cookies.push_back(cookie);
+		}
+	}
+
+	JsonFree(root);
+
+	if (parsed.cookies.empty() && parsed.refreshToken.empty())
+		return false;
+
+	account = parsed;
+	return true;
+}
+
+bool LunaSealAccount(const LunaAccount& account, const LunaKeyWrapper& wrapper,
+	const unsigned char* aesKey32, const unsigned char* nonce12,
+	std::string& blob, std::string& error) {
+	blob.clear();
+	if (!wrapper.wrap || !aesKey32 || !nonce12) {
+		error = "invalid auth seal arguments";
+		return false;
+	}
+
+	unsigned char wrapped[MAX_WRAPPED_KEY_LEN];
+	memset(wrapped, 0, sizeof(wrapped));
+	size_t wrappedLen = 0;
+	if (!wrapper.wrap(wrapper.context, aesKey32, AES_KEY_LEN, wrapped, sizeof(wrapped), wrappedLen)) {
+		WipeMemory(wrapped, sizeof(wrapped));
+		error = "key wrapping failed";
+		return false;
+	}
+	if (wrappedLen == 0 || wrappedLen > MAX_WRAPPED_KEY_LEN || wrappedLen > 0xFFFF) {
+		WipeMemory(wrapped, sizeof(wrapped));
+		error = "invalid wrapped key length";
+		return false;
+	}
+
+	std::string plaintext = LunaSerializeAccount(account);
+	if (plaintext.empty() || plaintext.size() > MAX_PLAINTEXT_LEN) {
+		WipeString(plaintext);
+		WipeMemory(wrapped, sizeof(wrapped));
+		error = "serialized session size out of bounds";
+		return false;
+	}
+
+	std::string aad;
+	aad.resize(HEADER_LEN + wrappedLen);
+	aad[0] = AUTH_MAGIC[0];
+	aad[1] = AUTH_MAGIC[1];
+	aad[2] = AUTH_MAGIC[2];
+	aad[3] = AUTH_MAGIC[3];
+	aad[4] = (char)AUTH_VERSION;
+	aad[5] = (char)AUTH_RESERVED;
+	WriteBE16((unsigned char*)&aad[6], (uint16_t)wrappedLen);
+	memcpy(&aad[HEADER_LEN], wrapped, wrappedLen);
+
+	std::string ciphertext;
+	ciphertext.resize(plaintext.size());
+	unsigned char tag[TAG_LEN];
+	memset(tag, 0, sizeof(tag));
+
+	mbedtls_gcm_context gcm;
+	mbedtls_gcm_init(&gcm);
+	int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey32, 256);
+	if (rc == 0) {
+		rc = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT,
+			plaintext.size(), nonce12, NONCE_LEN,
+			(const unsigned char*)aad.data(), aad.size(),
+			(const unsigned char*)plaintext.data(),
+			(unsigned char*)&ciphertext[0],
+			TAG_LEN, tag);
+	}
+	mbedtls_gcm_free(&gcm);
+
+	WipeString(plaintext);
+	WipeMemory(wrapped, sizeof(wrapped));
+
+	if (rc != 0) {
+		WipeMemory(tag, sizeof(tag));
+		error = "encryption failed";
+		return false;
+	}
+
+	unsigned char lenBuf[CIPHER_LEN_BYTES];
+	WriteBE32(lenBuf, (uint32_t)ciphertext.size());
+
+	size_t totalSize = aad.size() + NONCE_LEN + CIPHER_LEN_BYTES + ciphertext.size() + TAG_LEN;
+	blob.reserve(totalSize);
+	blob.append(aad.data(), aad.size());
+	blob.append((const char*)nonce12, NONCE_LEN);
+	blob.append((const char*)lenBuf, CIPHER_LEN_BYTES);
+	blob.append(ciphertext.data(), ciphertext.size());
+	blob.append((const char*)tag, TAG_LEN);
+
+	WipeMemory(tag, sizeof(tag));
+	return true;
+}
+
+bool LunaOpenAccount(const std::string& blob, const LunaKeyWrapper& wrapper,
+	LunaAccount& account, std::string& error) {
+	if (!wrapper.unwrap) {
+		error = "invalid auth open arguments";
+		return false;
+	}
+
+	const size_t minSize = HEADER_LEN + NONCE_LEN + CIPHER_LEN_BYTES + TAG_LEN;
+	if (blob.size() < minSize || blob.size() > MAX_BLOB_LEN) {
+		error = "invalid auth blob size";
+		return false;
+	}
+
+	const unsigned char* data = (const unsigned char*)blob.data();
+	if (memcmp(data, AUTH_MAGIC, sizeof(AUTH_MAGIC)) != 0) {
+		error = "invalid auth magic";
+		return false;
+	}
+	if (data[4] != AUTH_VERSION) {
+		error = "unsupported auth version";
+		return false;
+	}
+	if (data[5] != AUTH_RESERVED) {
+		error = "invalid auth header";
+		return false;
+	}
+
+	size_t wrappedLen = (size_t)ReadBE16(data + 6);
+	if (wrappedLen == 0 || wrappedLen > MAX_WRAPPED_KEY_LEN) {
+		error = "invalid wrapped key length";
+		return false;
+	}
+	if (blob.size() < minSize + wrappedLen) {
+		error = "truncated auth blob";
+		return false;
+	}
+
+	const size_t aadLen = HEADER_LEN + wrappedLen;
+	const unsigned char* wrappedPtr = data + HEADER_LEN;
+	const unsigned char* noncePtr = data + aadLen;
+	const unsigned char* cipherLenPtr = noncePtr + NONCE_LEN;
+	uint32_t cipherLen = ReadBE32(cipherLenPtr);
+	if (cipherLen == 0 || (size_t)cipherLen > MAX_PLAINTEXT_LEN) {
+		error = "invalid ciphertext length";
+		return false;
+	}
+
+	size_t fixedSize = aadLen + NONCE_LEN + CIPHER_LEN_BYTES + TAG_LEN;
+	if (blob.size() - fixedSize != (size_t)cipherLen) {
+		error = "auth blob length mismatch";
+		return false;
+	}
+
+	const unsigned char* cipherPtr = cipherLenPtr + CIPHER_LEN_BYTES;
+	const unsigned char* tagPtr = cipherPtr + cipherLen;
+
+	unsigned char aesKey[AES_KEY_LEN];
+	memset(aesKey, 0, sizeof(aesKey));
+	size_t aesKeyLen = 0;
+	if (!wrapper.unwrap(wrapper.context, wrappedPtr, wrappedLen, aesKey, sizeof(aesKey), aesKeyLen) ||
+		aesKeyLen != AES_KEY_LEN) {
+		WipeMemory(aesKey, sizeof(aesKey));
+		error = "key unwrap failed";
+		return false;
+	}
+
+	std::string plaintext;
+	plaintext.resize((size_t)cipherLen);
+
+	mbedtls_gcm_context gcm;
+	mbedtls_gcm_init(&gcm);
+	int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey, 256);
+	if (rc == 0) {
+		rc = mbedtls_gcm_auth_decrypt(&gcm,
+			(size_t)cipherLen,
+			noncePtr, NONCE_LEN,
+			data, aadLen,
+			tagPtr, TAG_LEN,
+			cipherPtr,
+			(unsigned char*)&plaintext[0]);
+	}
+	mbedtls_gcm_free(&gcm);
+	WipeMemory(aesKey, sizeof(aesKey));
+
+	if (rc != 0) {
+		WipeString(plaintext);
+		error = "authentication failed";
+		return false;
+	}
+
+	bool ok = LunaDeserializeAccount(plaintext, account);
+	WipeString(plaintext);
+	if (!ok) {
+		error = "invalid decrypted session payload";
+		return false;
+	}
+	return true;
+}
+
+bool LunaSaveAccount(const LunaAccount& account, std::string& error) {
+#ifdef _XBOX
+	if (account.cookies.empty() && account.refreshToken.empty()) {
+		error = "no credentials to save";
+		return false;
+	}
+
+	unsigned char aesKey[AES_KEY_LEN];
+	unsigned char nonce[NONCE_LEN];
+	RandomBytes(aesKey, sizeof(aesKey));
+	RandomBytes(nonce, sizeof(nonce));
+
+	std::string blob;
+	LunaKeyWrapper wrapper = MakeXboxKeyWrapper();
+	bool sealed = LunaSealAccount(account, wrapper, aesKey, nonce, blob, error);
+	WipeMemory(aesKey, sizeof(aesKey));
+	WipeMemory(nonce, sizeof(nonce));
+	if (!sealed) {
+		Log("Luna auth: failed to encrypt session");
+		return false;
+	}
+
+	if (!WriteFileString(AUTH_TEMP_PATH, blob)) {
+		DeleteFileA(AUTH_TEMP_PATH);
+		error = "failed to write encrypted session";
+		Log("Luna auth: failed to write encrypted session");
+		return false;
+	}
+	if (GetFileAttributesA(AUTH_PATH) != (DWORD)-1) {
+		if (!DeleteFileA(AUTH_PATH)) {
+			DeleteFileA(AUTH_TEMP_PATH);
+			error = "failed to replace encrypted session";
+			Log("Luna auth: failed to replace encrypted session");
+			return false;
+		}
+	}
+	if (!MoveFileA(AUTH_TEMP_PATH, AUTH_PATH)) {
+		DeleteFileA(AUTH_TEMP_PATH);
+		error = "failed to finalize encrypted session";
+		Log("Luna auth: failed to finalize encrypted session");
+		return false;
+	}
+	Log("Luna auth: saved encrypted session");
+	return true;
+#else
+	(void)account;
+	error = "console key vault unavailable on host";
+	return false;
+#endif
+}
+
+bool LunaLoadAccount(LunaAccount& account, std::string& error) {
+#ifdef _XBOX
+	HANDLE file = CreateFileA(AUTH_PATH, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE) {
+		error = "no saved session";
+		return false;
+	}
+	DWORD size = GetFileSize(file, NULL);
+	if (size == INVALID_FILE_SIZE || size == 0 || size > MAX_BLOB_LEN) {
+		CloseHandle(file);
+		error = "invalid saved session size";
+		Log("Luna auth: failed to decrypt saved session");
+		return false;
+	}
+	std::string blob;
+	blob.resize((size_t)size);
+	DWORD read = 0;
+	BOOL readOk = ReadFile(file, &blob[0], size, &read, NULL);
+	CloseHandle(file);
+	if (!readOk || read != size) {
+		error = "failed to read saved session";
+		Log("Luna auth: failed to decrypt saved session");
+		return false;
+	}
+
+	LunaKeyWrapper wrapper = MakeXboxKeyWrapper();
+	if (!LunaOpenAccount(blob, wrapper, account, error)) {
+		Log("Luna auth: failed to decrypt saved session");
+		return false;
+	}
+	Log("Luna auth: loaded encrypted session");
+	return true;
+#else
+	(void)account;
+	error = "console key vault unavailable on host";
+	return false;
+#endif
+}
+
+bool LunaEraseSavedAccount() {
+#ifdef _XBOX
+	bool ok = true;
+	if (!DeleteFileA(AUTH_PATH)) {
+		DWORD err = GetLastError();
+		if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+			ok = false;
+	}
+	if (!DeleteFileA(AUTH_TEMP_PATH)) {
+		DWORD err = GetLastError();
+		if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+			ok = false;
+	}
+	if (ok)
+		Log("Luna auth: erased saved session");
+	else
+		Log("Luna auth: failed to erase saved session");
+	return ok;
+#else
+	return false;
+#endif
+}

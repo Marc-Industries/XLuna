@@ -1,0 +1,7 @@
+#pragma once
+#define MBEDTLS_AES_C
+#define MBEDTLS_CIPHER_C
+#define MBEDTLS_GCM_C
+#define MBEDTLS_PLATFORM_C
+#define MBEDTLS_PLATFORM_UTIL_C
+#define MBEDTLS_AES_ROM_TABLES

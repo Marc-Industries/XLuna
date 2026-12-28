@@ -1,0 +1,1567 @@
+// WebRTC media transport for GeForce NOW without a WebRTC stack: ICE (RFC 8445) as the controlling agent towards an
+// ICE-lite server, DTLS 1.2 with use_srtp (RFC 5764) through mbedTLS, and SRTP (RFC 3711) decryption.
+#include "webrtc.h"
+#include "sdp.h"
+#include "net.h"
+#include "sctp.h"
+#include "input.h"
+#include <mbedtls/ssl.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/x509_crt.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
+#include <mbedtls/aes.h>
+#include <stdio.h>
+#include <string.h>
+#include <deque>
+#include <vector>
+
+namespace {
+
+const uint32_t STUN_MAGIC = 0x2112A442;
+const int MAX_SSRCS = 8;
+const int DTLS_TIMEOUT_MS = 15000;
+const int ICE_TIMEOUT_MS = 20000;
+// Video packets are held in sequence order this long for a retransmission before they count as lost
+const int REORDER_SLOTS = 1024;
+const int NACK_RETRY_MS = 40;
+const int NACK_TRIES = 4;
+const int GIVE_UP_MS = 250;
+const int PLI_INTERVAL_MS = 400;
+const int REPORT_INTERVAL_MS = 500;
+const int TWCC_INTERVAL_MS = 50;
+const int TWCC_MAX_PACKETS = 500;
+
+struct Timer {
+	DWORD start;
+	uint32_t intermediateMs, finalMs;
+};
+
+// SRTP receive state for one SSRC (RFC 3711 3.3.1)
+struct SsrcState {
+	uint32_t ssrc, roc;
+	uint16_t highestSeq;
+	bool used;
+};
+
+struct SrtpKeys {
+	mbedtls_aes_context aes;
+	mbedtls_md_context_t hmac;
+	unsigned char salt[14];
+	size_t tagLength;
+};
+
+// One video packet waiting for its turn
+struct Slot {
+	bool used;
+	bool marker;
+	uint16_t seq;
+	uint16_t length;
+	uint32_t timestamp;
+	unsigned char data[1400];
+};
+
+struct Arrival {
+	uint16_t seq;
+	uint64_t us;
+};
+
+struct Missing {
+	uint16_t seq;
+	DWORD lastNack;
+	DWORD detected;
+	int tries;
+};
+
+}  // namespace
+
+struct Media {
+	SOCKET socket;
+	int localPort;
+	std::string ufrag, pwd, fingerprint;
+	std::string remoteUfrag, remotePwd, remoteFingerprint;
+	int videoPt, rtxPt, audioPt;
+	sockaddr_in target;
+	bool haveTarget;
+	bool lunaMode;
+	std::vector<sockaddr_in> candidates;
+	size_t nextCandidate;
+
+	// ICE
+	unsigned char tieBreaker[8];
+	unsigned char transactions[8][12];
+	DWORD transactionSent[8];
+	int nextTransaction;
+	DWORD lastCheck, iceStart;
+	unsigned int checksSent;
+	bool iceConnected;
+
+	// DTLS
+	mbedtls_pk_context key;
+	mbedtls_x509_crt cert;
+	mbedtls_ssl_config conf;
+	mbedtls_ssl_context ssl;
+	Timer timer;
+	std::deque<std::string> dtlsQueue;
+	unsigned char master[48], clientRandom[32], serverRandom[32];
+	mbedtls_tls_prf_types prfType;
+	bool dtlsServer;
+	bool keysExported, dtlsStarted, dtlsConnected;
+	DWORD dtlsStart;
+	unsigned int dataChannelBytes;
+
+	// SRTP
+	SrtpKeys in;
+	bool srtpReady;
+	SsrcState ssrcs[MAX_SSRCS];
+	bool spsLogged;
+
+	VideoSink videoSink;
+	void* videoContext;
+	AudioSink audioSink;
+	void* audioContext;
+
+	// Video receive side: packets are delivered in sequence order, gaps are NACKed and wait for RTX
+	Slot* slots;
+	bool videoStarted;
+	uint16_t deliverSeq, highestSeq;
+	DWORD stalledSince;
+	std::deque<Missing> missing;
+	uint32_t videoSsrc;
+	uint32_t received, cycles, baseSeq, lastExpected, lastReceived;
+
+	// Transport-wide congestion control: arrival times of every packet, reported every 50 ms
+	int twccId;
+	std::vector<Arrival> arrivals;
+	bool twccStarted;
+	uint16_t twccNext;
+	unsigned char twccCount;
+	DWORD lastTwcc;
+
+	// Data channels: SCTP inside DTLS, our input channels and the server's control channel
+	Sctp* sctp;
+	int inputStream, partialStream, controlStream;
+	bool inputReady;
+	InputEncoder* input;
+	ChannelSink channelSink;
+	void* channelContext;
+
+	// Diagnostics, peaks since MediaTakePeaks
+	DWORD lastRead;
+	MediaPeaks peaks;
+
+	// Outgoing SRTCP
+	SrtpKeys rtcpOut;
+	uint32_t ownSsrc, rtcpIndex;
+	DWORD lastPli, lastReport;
+
+	MediaStats stats;
+	std::string failure;
+};
+
+namespace {
+
+void Put16(unsigned char* p, unsigned int v) {
+	p[0] = (unsigned char)(v >> 8);
+	p[1] = (unsigned char)v;
+}
+
+void Put32(unsigned char* p, uint32_t v) {
+	p[0] = (unsigned char)(v >> 24);
+	p[1] = (unsigned char)(v >> 16);
+	p[2] = (unsigned char)(v >> 8);
+	p[3] = (unsigned char)v;
+}
+
+unsigned int Get16(const unsigned char* p) {
+	return (p[0] << 8) | p[1];
+}
+
+uint32_t Get32(const unsigned char* p) {
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+std::string FingerprintOf(const unsigned char* der, size_t length) {
+	unsigned char hash[32];
+	mbedtls_sha256_ret(der, length, hash, 0);
+	static const char digits[] = "0123456789ABCDEF";
+	std::string text;
+	for (int i = 0; i < 32; i++) {
+		if (i)
+			text += ':';
+		text += digits[hash[i] >> 4];
+		text += digits[hash[i] & 15];
+	}
+	return text;
+}
+
+std::string RandomToken(size_t length) {
+	static const char chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+	unsigned char bytes[64];
+	RandomBytes(bytes, length);
+	std::string token;
+	for (size_t i = 0; i < length; i++)
+		token += chars[bytes[i] % (sizeof(chars) - 1)];
+	return token;
+}
+
+void Fail(Media* m, const std::string& why) {
+	if (m->failure.empty()) {
+		m->failure = why;
+		Log("Media: %s", why.c_str());
+	}
+}
+
+void SendTo(Media* m, const unsigned char* data, size_t length, const sockaddr_in& to) {
+	sendto(m->socket, (const char*)data, (int)length, 0, (const sockaddr*)&to, sizeof(to));
+}
+
+// ---- STUN ----
+
+uint32_t Crc32(const unsigned char* data, size_t length) {
+	static uint32_t table[256];
+	static bool ready = false;
+	if (!ready) {
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++)
+				c = c & 1 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
+			table[i] = c;
+		}
+		ready = true;
+	}
+	uint32_t crc = 0xFFFFFFFF;
+	for (size_t i = 0; i < length; i++)
+		crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+	return crc ^ 0xFFFFFFFF;
+}
+
+size_t StunAttribute(unsigned char* p, size_t at, unsigned int type, const void* data, size_t length) {
+	Put16(p + at, type);
+	Put16(p + at + 2, (unsigned int)length);
+	memcpy(p + at + 4, data, length);
+	size_t padded = (length + 3) & ~3;
+	memset(p + at + 4 + length, 0, padded - length);
+	return at + 4 + padded;
+}
+
+size_t StunHeader(unsigned char* p, unsigned int type, const unsigned char transaction[12]) {
+	Put16(p, type);
+	Put16(p + 2, 0);
+	Put32(p + 4, STUN_MAGIC);
+	memcpy(p + 8, transaction, 12);
+	return 20;
+}
+
+// Adds MESSAGE-INTEGRITY (HMAC-SHA1 with the short-term password) and FINGERPRINT
+size_t StunFinish(unsigned char* p, size_t at, const std::string& password) {
+	unsigned char mac[20];
+	Put16(p + 2, (unsigned int)(at - 20 + 24));
+	mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), (const unsigned char*)password.data(), password.size(), p, at, mac);
+	at = StunAttribute(p, at, 0x0008, mac, 20);
+	Put16(p + 2, (unsigned int)(at - 20 + 8));
+	unsigned char crc[4];
+	Put32(crc, Crc32(p, at) ^ 0x5354554E);
+	return StunAttribute(p, at, 0x8028, crc, 4);
+}
+
+void SendCheck(Media* m) {
+	if (m->candidates.empty() && !m->haveTarget)
+		return;
+	sockaddr_in target = m->target;
+	if (!m->iceConnected && !m->candidates.empty()) {
+		target = m->candidates[m->nextCandidate % m->candidates.size()];
+		m->nextCandidate++;
+	}
+	unsigned char* transaction = m->transactions[m->nextTransaction];
+	m->transactionSent[m->nextTransaction] = Ms();
+	m->nextTransaction = (m->nextTransaction + 1) % 8;
+	RandomBytes(transaction, 12);
+	unsigned char p[256];
+	size_t at = StunHeader(p, 0x0001, transaction);
+	std::string username = m->remoteUfrag + ":" + m->ufrag;
+	at = StunAttribute(p, at, 0x0006, username.data(), username.size());
+	unsigned char priority[4];
+	Put32(priority, 0x6EFFFFFF);    // peer reflexive, the server learns our NAT address from this check
+	at = StunAttribute(p, at, 0x0024, priority, 4);
+	at = StunAttribute(p, at, 0x802A, m->tieBreaker, 8);    // ICE-CONTROLLING
+	at = StunAttribute(p, at, 0x0025, "", 0);               // USE-CANDIDATE
+	at = StunFinish(p, at, m->remotePwd);
+	SendTo(m, p, at, target);
+	m->lastCheck = Ms();
+	m->checksSent++;
+}
+
+void HandleStun(Media* m, const unsigned char* p, size_t length, const sockaddr_in& from) {
+	if (length < 20 || Get32(p + 4) != STUN_MAGIC)
+		return;
+	unsigned int type = Get16(p);
+	if (type == 0x0101 || type == 0x0111) {
+		bool ours = false;
+		for (int i = 0; i < 8; i++)
+			if (memcmp(m->transactions[i], p + 8, 12) == 0) {
+				ours = true;
+				m->stats.rttMs = Ms() - m->transactionSent[i];
+			}
+		if (!ours)
+			return;
+		size_t at = 20;
+		unsigned int code = 0;
+		IN_ADDR mapped;
+		mapped.s_addr = 0;
+		unsigned int mappedPort = 0;
+		while (at + 4 <= length) {
+			unsigned int attr = Get16(p + at), attrLength = Get16(p + at + 2);
+			const unsigned char* value = p + at + 4;
+			if (at + 4 + attrLength > length)
+				break;
+			if (attr == 0x0020 && attrLength >= 8 && value[1] == 1) {
+				mappedPort = Get16(value + 2) ^ (STUN_MAGIC >> 16);
+				uint32_t ip = Get32(value + 4) ^ STUN_MAGIC;
+				mapped.S_un.S_un_b.s_b1 = (unsigned char)(ip >> 24);
+				mapped.S_un.S_un_b.s_b2 = (unsigned char)(ip >> 16);
+				mapped.S_un.S_un_b.s_b3 = (unsigned char)(ip >> 8);
+				mapped.S_un.S_un_b.s_b4 = (unsigned char)ip;
+			} else if (attr == 0x0009 && attrLength >= 4) {
+				code = (value[2] & 7) * 100 + value[3];
+			}
+			at += 4 + ((attrLength + 3) & ~3);
+		}
+		if (type == 0x0111) {
+			char text[64];
+			_snprintf(text, sizeof(text), "the server rejected the ICE check (STUN error %u)", code);
+			text[sizeof(text) - 1] = 0;
+			Fail(m, text);
+			return;
+		}
+		if (!m->iceConnected) {
+			m->iceConnected = true;
+			// The address that answered is the one the stream uses: checks can go to several in turn (gfn.cpp), and an
+			// answer to an earlier one can arrive after the target moved on
+			m->target = from;
+			Log("ICE connected after %u checks, %u ms, the server sees us at %u.%u.%u.%u:%u", m->checksSent, Ms() - m->iceStart,
+				mapped.S_un.S_un_b.s_b1, mapped.S_un.S_un_b.s_b2, mapped.S_un.S_un_b.s_b3, mapped.S_un.S_un_b.s_b4, mappedPort);
+		}
+	} else if (type == 0x0001) {
+		// A check from the server, answer it so either side's checks work
+		unsigned char reply[256];
+		size_t at = StunHeader(reply, 0x0101, p + 8);
+		unsigned char address[8];
+		address[0] = 0;
+		address[1] = 1;
+		Put16(address + 2, ntohs(from.sin_port) ^ (STUN_MAGIC >> 16));
+		const unsigned char* ip = (const unsigned char*)&from.sin_addr;
+		Put32(address + 4, Get32(ip) ^ STUN_MAGIC);
+		at = StunAttribute(reply, at, 0x0020, address, 8);
+		at = StunFinish(reply, at, m->pwd);
+		SendTo(m, reply, at, from);
+	}
+}
+
+// ---- DTLS ----
+
+void TimerSet(void* context, uint32_t intermediateMs, uint32_t finalMs) {
+	Timer* t = (Timer*)context;
+	t->start = Ms();
+	t->intermediateMs = intermediateMs;
+	t->finalMs = finalMs;
+}
+
+int TimerGet(void* context) {
+	Timer* t = (Timer*)context;
+	if (!t->finalMs)
+		return -1;
+	DWORD elapsed = Ms() - t->start;
+	if (elapsed >= t->finalMs)
+		return 2;
+	if (elapsed >= t->intermediateMs)
+		return 1;
+	return 0;
+}
+
+int DtlsSend(void* context, const unsigned char* data, size_t length) {
+	Media* m = (Media*)context;
+	SendTo(m, data, length, m->target);
+	return (int)length;
+}
+
+int DtlsReceive(void* context, unsigned char* buffer, size_t length) {
+	Media* m = (Media*)context;
+	if (m->dtlsQueue.empty())
+		return MBEDTLS_ERR_SSL_WANT_READ;
+	std::string& packet = m->dtlsQueue.front();
+	size_t n = packet.size() < length ? packet.size() : length;
+	memcpy(buffer, packet.data(), n);
+	m->dtlsQueue.pop_front();
+	return (int)n;
+}
+
+int ExportKeys(void* context, const unsigned char* master, const unsigned char*, size_t, size_t, size_t,
+	const unsigned char clientRandom[32], const unsigned char serverRandom[32], mbedtls_tls_prf_types prfType) {
+	Media* m = (Media*)context;
+	memcpy(m->master, master, 48);
+	memcpy(m->clientRandom, clientRandom, 32);
+	memcpy(m->serverRandom, serverRandom, 32);
+	m->prfType = prfType;
+	m->keysExported = true;
+	return 0;
+}
+
+// The SRTP key derivation function, AES-CM PRF with key derivation rate 0 (RFC 3711 4.3)
+void SrtpDerive(const unsigned char masterKey[16], const unsigned char masterSalt[14], unsigned char label, unsigned char* out,
+	size_t length) {
+	unsigned char iv[16], stream[16];
+	memset(iv, 0, sizeof(iv));
+	memcpy(iv, masterSalt, 14);
+	iv[7] ^= label;
+	mbedtls_aes_context aes;
+	mbedtls_aes_init(&aes);
+	mbedtls_aes_setkey_enc(&aes, masterKey, 128);
+	memset(out, 0, length);
+	size_t offset = 0;
+	mbedtls_aes_crypt_ctr(&aes, length, &offset, iv, stream, out, out);
+	mbedtls_aes_free(&aes);
+}
+
+void SrtpSetup(SrtpKeys& k, const unsigned char masterKey[16], const unsigned char masterSalt[14], size_t tagLength) {
+	unsigned char sessionKey[16], authKey[20];
+	SrtpDerive(masterKey, masterSalt, 0, sessionKey, 16);
+	SrtpDerive(masterKey, masterSalt, 1, authKey, 20);
+	SrtpDerive(masterKey, masterSalt, 2, k.salt, 14);
+	mbedtls_aes_init(&k.aes);
+	mbedtls_aes_setkey_enc(&k.aes, sessionKey, 128);
+	mbedtls_md_init(&k.hmac);
+	mbedtls_md_setup(&k.hmac, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 1);
+	mbedtls_md_hmac_starts(&k.hmac, authKey, 20);
+	k.tagLength = tagLength;
+}
+
+void SrtcpSetup(SrtpKeys& k, const unsigned char masterKey[16], const unsigned char masterSalt[14]) {
+	unsigned char sessionKey[16], authKey[20];
+	SrtpDerive(masterKey, masterSalt, 3, sessionKey, 16);
+	SrtpDerive(masterKey, masterSalt, 4, authKey, 20);
+	SrtpDerive(masterKey, masterSalt, 5, k.salt, 14);
+	mbedtls_aes_init(&k.aes);
+	mbedtls_aes_setkey_enc(&k.aes, sessionKey, 128);
+	mbedtls_md_init(&k.hmac);
+	mbedtls_md_setup(&k.hmac, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 1);
+	mbedtls_md_hmac_starts(&k.hmac, authKey, 20);
+	k.tagLength = 10;    // SRTCP keeps the 80-bit tag in both profiles (RFC 5764 4.1.2)
+}
+
+void SctpToDtls(void* context, const unsigned char* data, size_t length) {
+	Media* m = (Media*)context;
+	mbedtls_ssl_write(&m->ssl, data, length);
+}
+
+void OnChannelMessage(void* context, int stream, const std::string& label, const unsigned char* data, size_t length) {
+	Media* m = (Media*)context;
+	if (m->lunaMode) {
+		if (m->channelSink)
+			m->channelSink(m->channelContext, stream, label, data, length);
+		return;
+	}
+	if (stream == m->inputStream) {
+		if (m->input && InputHandshake(*m->input, data, length)) {
+			m->inputReady = true;
+			Log("Input channel ready, protocol v%d", m->input->version);
+		}
+		return;
+	}
+	if (label == "control_channel") {
+		Log("Control: %.100s", std::string((const char*)data, length).c_str());
+		return;
+	}
+	Log("Data channel \"%s\": %u bytes", label.c_str(), (unsigned)length);
+}
+
+void OnHandshakeDone(Media* m) {
+	const mbedtls_x509_crt* peer = mbedtls_ssl_get_peer_cert(&m->ssl);
+	if (!peer) {
+		Fail(m, m->dtlsServer ? "the client sent no DTLS certificate" : "the server sent no DTLS certificate");
+		return;
+	}
+	std::string seen = FingerprintOf(peer->raw.p, peer->raw.len);
+	if (_stricmp(seen.c_str(), m->remoteFingerprint.c_str()) != 0) {
+		Fail(m, m->dtlsServer ? "the client's DTLS certificate doesn't match the answer's fingerprint"
+			: "the server's DTLS certificate doesn't match the offer's fingerprint");
+		return;
+	}
+	mbedtls_dtls_srtp_info srtp;
+	mbedtls_ssl_get_dtls_srtp_negotiation_result(&m->ssl, &srtp);
+	size_t tagLength;
+	if (srtp.chosen_dtls_srtp_profile == MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80)
+		tagLength = 10;
+	else if (srtp.chosen_dtls_srtp_profile == MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32)
+		tagLength = 4;
+	else {
+		Fail(m, "the server didn't agree to an SRTP profile");
+		return;
+	}
+	if (!m->keysExported) {
+		Fail(m, "mbedTLS didn't hand over the DTLS keys");
+		return;
+	}
+	unsigned char random[64], keys[60];
+	memcpy(random, m->clientRandom, 32);
+	memcpy(random + 32, m->serverRandom, 32);
+	int result = mbedtls_ssl_tls_prf(m->prfType, m->master, 48, "EXTRACTOR-dtls_srtp", random, 64, keys, 60);
+	if (result) {
+		Fail(m, "deriving the SRTP keys failed: " + TlsError(result));
+		return;
+	}
+	// RFC 5764 4.2: client_write_key[16], server_write_key[16], client_write_salt[14], server_write_salt[14].
+	if (m->dtlsServer) {
+		// We're the DTLS server: decrypt incoming SRTP with the client's keys, encrypt outgoing SRTCP with ours.
+		SrtpSetup(m->in, keys, keys + 32, tagLength);
+		SrtcpSetup(m->rtcpOut, keys + 16, keys + 46);
+	} else {
+		// We're the DTLS client: decrypt incoming SRTP with the server's keys, encrypt outgoing SRTCP with ours.
+		SrtpSetup(m->in, keys + 16, keys + 46, tagLength);
+		SrtcpSetup(m->rtcpOut, keys, keys + 32);
+	}
+	m->srtpReady = true;
+	m->dtlsConnected = true;
+	Log("DTLS connected as %s in %u ms: %s, SRTP %s, certificate fingerprint verified",
+		m->dtlsServer ? "server" : "client", Ms() - m->dtlsStart,
+		mbedtls_ssl_get_ciphersuite(&m->ssl), tagLength == 10 ? "AES128_CM_HMAC_SHA1_80" : "AES128_CM_HMAC_SHA1_32");
+	m->sctp = SctpCreate(SctpToDtls, OnChannelMessage, m);
+	SctpStart(m->sctp);
+}
+
+void DriveDtls(Media* m) {
+	if (!m->dtlsStarted) {
+		m->dtlsStarted = true;
+		m->dtlsStart = Ms();
+		Log("DTLS handshake starting (%s)", m->dtlsServer ? "server" : "client");
+	}
+	if (!m->dtlsConnected) {
+		int result = mbedtls_ssl_handshake(&m->ssl);
+		if (result == 0)
+			OnHandshakeDone(m);
+		else if (result == MBEDTLS_ERR_SSL_HELLO_VERIFY_REQUIRED)
+			mbedtls_ssl_session_reset(&m->ssl);
+		else if (result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE)
+			Fail(m, "DTLS handshake failed: " + TlsError(result));
+		else if (Ms() - m->dtlsStart > DTLS_TIMEOUT_MS)
+			Fail(m, "the DTLS handshake timed out");
+		return;
+	}
+	// After the handshake DTLS carries the SCTP data channel, read it so alerts are seen
+	unsigned char buffer[1500];
+	while (!m->dtlsQueue.empty()) {
+		int result = mbedtls_ssl_read(&m->ssl, buffer, sizeof(buffer));
+		if (result > 0) {
+			m->dataChannelBytes += result;
+			if (m->sctp)
+				SctpReceive(m->sctp, buffer, (size_t)result);
+		}
+		else if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == 0) {
+			Fail(m, "the server closed DTLS");
+			return;
+		} else if (result != MBEDTLS_ERR_SSL_WANT_READ)
+			break;
+	}
+}
+
+// ---- SRTP and H.264 ----
+
+void CountNal(Media* m, const unsigned char* nal, size_t length) {
+	unsigned int type = nal[0] & 0x1F;
+	if (type == 7) {
+		m->stats.sps++;
+		if (!m->spsLogged && length >= 4) {
+			m->spsLogged = true;
+			Log("First SPS: profile %u, constraints 0x%02X, level %u", nal[1], nal[2], nal[3]);
+		}
+	} else if (type == 8) {
+		m->stats.pps++;
+	} else if (type == 5) {
+		m->stats.idr++;
+	}
+}
+
+void AnalyzeVideo(Media* m, const unsigned char* payload, size_t length) {
+	if (!length)
+		return;
+	unsigned int type = payload[0] & 0x1F;
+	if (type >= 1 && type <= 23) {
+		CountNal(m, payload, length);
+	} else if (type == 24) {
+		size_t at = 1;
+		while (at + 2 < length) {
+			size_t size = Get16(payload + at);
+			if (at + 2 + size > length || !size)
+				break;
+			CountNal(m, payload + at + 2, size);
+			at += 2 + size;
+		}
+	} else if (type == 28 && length >= 2 && (payload[1] & 0x80)) {
+		unsigned char nal[4];
+		nal[0] = (payload[0] & 0xE0) | (payload[1] & 0x1F);
+		memcpy(nal + 1, payload + 2, length >= 5 ? 3 : 0);
+		CountNal(m, nal, length >= 5 ? 4 : 1);
+	}
+}
+
+// ---- RTCP feedback (RFC 3550 receiver reports, RFC 4585 NACK and PLI), sent as SRTCP ----
+
+void SendRtcp(Media* m, unsigned char* p, size_t length) {
+	if (!m->srtpReady)
+		return;
+	uint32_t index = m->rtcpIndex++ & 0x7FFFFFFF;
+	unsigned char iv[16], stream[16];
+	memcpy(iv, m->rtcpOut.salt, 14);
+	iv[14] = iv[15] = 0;
+	for (int i = 0; i < 4; i++)
+		iv[4 + i] ^= p[4 + i];
+	iv[10] ^= (unsigned char)(index >> 24);
+	iv[11] ^= (unsigned char)(index >> 16);
+	iv[12] ^= (unsigned char)(index >> 8);
+	iv[13] ^= (unsigned char)index;
+	size_t offset = 0;
+	mbedtls_aes_crypt_ctr(&m->rtcpOut.aes, length - 8, &offset, iv, stream, p + 8, p + 8);
+	Put32(p + length, 0x80000000 | index);    // E flag: encrypted
+	length += 4;
+	unsigned char mac[20];
+	mbedtls_md_hmac_reset(&m->rtcpOut.hmac);
+	mbedtls_md_hmac_update(&m->rtcpOut.hmac, p, length);
+	mbedtls_md_hmac_finish(&m->rtcpOut.hmac, mac);
+	memcpy(p + length, mac, 10);
+	SendTo(m, p, length + 10, m->target);
+}
+
+// A receiver report for the video stream, the start of every compound packet
+size_t ReceiverReport(Media* m, unsigned char* p) {
+	uint32_t extended = m->cycles + m->highestSeq;
+	uint32_t expected = extended - m->baseSeq + 1;
+	int32_t lost = (int32_t)(expected - m->received);
+	if (lost < 0)
+		lost = 0;
+	uint32_t expectedInterval = expected - m->lastExpected;
+	uint32_t receivedInterval = m->received - m->lastReceived;
+	m->lastExpected = expected;
+	m->lastReceived = m->received;
+	unsigned int fraction = 0;
+	if (expectedInterval && receivedInterval < expectedInterval)
+		fraction = ((expectedInterval - receivedInterval) << 8) / expectedInterval;
+	p[0] = 0x81;
+	p[1] = 201;
+	Put16(p + 2, 7);
+	Put32(p + 4, m->ownSsrc);
+	Put32(p + 8, m->videoSsrc);
+	Put32(p + 12, ((uint32_t)fraction << 24) | ((uint32_t)lost & 0xFFFFFF));
+	Put32(p + 16, extended);
+	Put32(p + 20, 0);    // jitter
+	Put32(p + 24, 0);    // last SR
+	Put32(p + 28, 0);    // delay since last SR
+	return 32;
+}
+
+void SendFeedback(Media* m, bool pli) {
+	if (!m->videoStarted)
+		return;
+	unsigned char p[512];
+	size_t at = ReceiverReport(m, p);
+	DWORD now = Ms();
+	// Generic NACK: a packet id and a bitmask of the 16 after it
+	size_t nackStart = at, entries = 0;
+	at += 12;
+	for (size_t i = 0; i < m->missing.size() && entries < 60; ) {
+		Missing& first = m->missing[i];
+		if (now - first.lastNack < (DWORD)NACK_RETRY_MS || first.tries >= NACK_TRIES) {
+			i++;
+			continue;
+		}
+		uint16_t pid = first.seq;
+		unsigned int mask = 0;
+		first.lastNack = now;
+		first.tries++;
+		size_t j = i + 1;
+		for (; j < m->missing.size(); j++) {
+			uint16_t delta = (uint16_t)(m->missing[j].seq - pid);
+			if (delta == 0 || delta > 16)
+				break;
+			if (now - m->missing[j].lastNack >= (DWORD)NACK_RETRY_MS && m->missing[j].tries < NACK_TRIES) {
+				mask |= 1u << (delta - 1);
+				m->missing[j].lastNack = now;
+				m->missing[j].tries++;
+			}
+		}
+		Put16(p + at, pid);
+		Put16(p + at + 2, mask);
+		at += 4;
+		entries++;
+		m->stats.nacks++;
+		i = j;
+	}
+	if (entries) {
+		p[nackStart] = 0x81;    // FMT 1, generic NACK
+		p[nackStart + 1] = 205;
+		Put16(p + nackStart + 2, (unsigned int)(2 + entries));
+		Put32(p + nackStart + 4, m->ownSsrc);
+		Put32(p + nackStart + 8, m->videoSsrc);
+	} else {
+		at = nackStart;
+	}
+	if (pli) {
+		p[at] = 0x81;    // FMT 1, picture loss indication
+		p[at + 1] = 206;
+		Put16(p + at + 2, 2);
+		Put32(p + at + 4, m->ownSsrc);
+		Put32(p + at + 8, m->videoSsrc);
+		at += 12;
+		m->stats.plis++;
+	}
+	SendRtcp(m, p, at);
+	m->lastReport = now;
+}
+
+// Microseconds from the CPU's time base, for arrival times
+uint64_t NowUs() {
+	static LARGE_INTEGER frequency;
+	if (!frequency.QuadPart)
+		QueryPerformanceFrequency(&frequency);
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	return (uint64_t)(now.QuadPart / frequency.QuadPart) * 1000000 +
+		(uint64_t)(now.QuadPart % frequency.QuadPart) * 1000000 / frequency.QuadPart;
+}
+
+// The transport-wide sequence number from a one-byte header extension block (RFC 8285), -1 without one
+int TransportSeq(Media* m, const unsigned char* p, size_t length) {
+	if (!m->twccId || !(p[0] & 0x10))
+		return -1;
+	size_t start = 12 + 4 * (p[0] & 0x0F);
+	if (start + 4 > length || Get16(p + start) != 0xBEDE)
+		return -1;
+	size_t at = start + 4, end = at + 4 * Get16(p + start + 2);
+	if (end > length)
+		return -1;
+	while (at < end) {
+		unsigned int id = p[at] >> 4, size = (p[at] & 0x0F) + 1;
+		if (id == 0) {
+			at++;
+			continue;
+		}
+		if (id == 15 || at + 1 + size > end)
+			break;
+		if ((int)id == m->twccId && size == 2)
+			return (int)Get16(p + at + 1);
+		at += 1 + size;
+	}
+	return -1;
+}
+
+// Transport-wide congestion control feedback (draft-holmer-rmcat-transport-wide-cc-extensions-01): which packets
+// arrived and when, as deltas of 250 us
+void SendTransportFeedback(Media* m) {
+	m->lastTwcc = Ms();
+	if (m->arrivals.empty())
+		return;
+	if (!m->twccStarted) {
+		m->twccStarted = true;
+		m->twccNext = m->arrivals[0].seq;
+		for (size_t i = 1; i < m->arrivals.size(); i++)
+			if ((int16_t)(m->arrivals[i].seq - m->twccNext) < 0)
+				m->twccNext = m->arrivals[i].seq;
+	}
+	int count = 0;
+	for (size_t i = 0; i < m->arrivals.size(); i++) {
+		int offset = (int16_t)(m->arrivals[i].seq - m->twccNext);
+		if (offset >= 0 && offset < TWCC_MAX_PACKETS && offset + 1 > count)
+			count = offset + 1;
+	}
+	if (!count) {
+		m->arrivals.clear();
+		return;
+	}
+	std::vector<uint64_t> times(count, 0);
+	std::vector<bool> got(count, false);
+	for (size_t i = 0; i < m->arrivals.size(); i++) {
+		int offset = (int16_t)(m->arrivals[i].seq - m->twccNext);
+		if (offset >= 0 && offset < count && !got[offset]) {
+			got[offset] = true;
+			times[offset] = m->arrivals[i].us;
+		}
+	}
+	m->arrivals.clear();
+
+	int first = 0;
+	while (!got[first])
+		first++;
+	uint64_t reference = times[first] / 64000;
+	uint64_t previous = reference * 64000;
+
+	std::vector<unsigned char> symbols(count, 0);
+	std::vector<unsigned char> deltas;
+	for (int i = 0; i < count; i++) {
+		if (!got[i])
+			continue;
+		int64_t ticks = ((int64_t)times[i] - (int64_t)previous) / 250;
+		if (ticks >= 0 && ticks <= 255) {
+			symbols[i] = 1;
+			deltas.push_back((unsigned char)ticks);
+		} else {
+			if (ticks > 32767) ticks = 32767;
+			if (ticks < -32768) ticks = -32768;
+			symbols[i] = 2;
+			deltas.push_back((unsigned char)((uint16_t)ticks >> 8));
+			deltas.push_back((unsigned char)ticks);
+		}
+		previous += ticks * 250;
+	}
+
+	static unsigned char p[4096];
+	size_t at = 20;
+	// Two-bit status vector chunks, seven packets each
+	for (int i = 0; i < count; i += 7) {
+		unsigned int chunk = 0xC000;
+		for (int k = 0; k < 7 && i + k < count; k++)
+			chunk |= symbols[i + k] << (12 - 2 * k);
+		Put16(p + at, chunk);
+		at += 2;
+	}
+	memcpy(p + at, &deltas[0], deltas.size());
+	at += deltas.size();
+	while (at % 4)
+		p[at++] = 0;
+	p[0] = 0x8F;    // FMT 15
+	p[1] = 205;
+	Put16(p + 2, (unsigned int)(at / 4 - 1));
+	Put32(p + 4, m->ownSsrc);
+	Put32(p + 8, m->videoSsrc);
+	Put16(p + 12, m->twccNext);
+	Put16(p + 14, (unsigned int)count);
+	Put32(p + 16, ((uint32_t)(reference & 0xFFFFFF) << 8) | m->twccCount++);
+	SendRtcp(m, p, at);
+	m->twccNext = (uint16_t)(m->twccNext + count);
+	m->stats.twccReports++;
+}
+
+void Deliver(Media* m, Slot& slot) {
+	if (m->videoSink)
+		m->videoSink(m->videoContext, slot.data, slot.length, slot.seq, slot.timestamp, slot.marker);
+	slot.used = false;
+}
+
+// Takes a decrypted video payload (from the stream or unwrapped from RTX) into the reorder buffer
+void ReceiveVideo(Media* m, const unsigned char* payload, size_t length, uint16_t seq, uint32_t timestamp, bool marker,
+	bool retransmitted) {
+	if (length > sizeof(m->slots[0].data))
+		return;
+	if (!m->videoStarted) {
+		m->videoStarted = true;
+		m->deliverSeq = m->highestSeq = seq;
+		m->baseSeq = seq;
+	}
+	int16_t ahead = (int16_t)(seq - m->deliverSeq);
+	if (ahead < 0)
+		return;    // already delivered or given up on
+	if (ahead >= REORDER_SLOTS) {
+		// Far ahead, start over from here
+		for (int i = 0; i < REORDER_SLOTS; i++)
+			m->slots[i].used = false;
+		m->missing.clear();
+		m->deliverSeq = m->highestSeq = seq;
+	}
+	Slot& slot = m->slots[seq % REORDER_SLOTS];
+	if (slot.used && slot.seq == seq)
+		return;    // duplicate
+	slot.used = true;
+	slot.seq = seq;
+	slot.timestamp = timestamp;
+	slot.marker = marker;
+	slot.length = (uint16_t)length;
+	memcpy(slot.data, payload, length);
+	m->received++;
+	if (retransmitted) {
+		m->stats.recovered++;
+		for (size_t i = 0; i < m->missing.size(); i++)
+			if (m->missing[i].seq == seq) {
+				DWORD took = Ms() - m->missing[i].detected;
+				if (took > m->peaks.recoverMs)
+					m->peaks.recoverMs = took;
+				m->missing.erase(m->missing.begin() + i);
+				break;
+			}
+	}
+	int16_t beyond = (int16_t)(seq - m->highestSeq);
+	if (beyond > 0) {
+		unsigned int gapLength = 0;
+		for (uint16_t s = (uint16_t)(m->highestSeq + 1); s != seq; s++) {
+			Missing gap;
+			gap.seq = s;
+			gap.lastNack = 0;
+			gap.detected = Ms();
+			gap.tries = 0;
+			m->missing.push_back(gap);
+			gapLength++;
+		}
+		if (gapLength) {
+			m->peaks.gaps++;
+			if (gapLength > m->peaks.longestGap)
+				m->peaks.longestGap = gapLength;
+		}
+		if (seq < m->highestSeq)
+			m->cycles += 65536;
+		m->highestSeq = seq;
+	} else if (!retransmitted) {
+		// Arrived late by itself
+		for (size_t i = 0; i < m->missing.size(); i++)
+			if (m->missing[i].seq == seq) {
+				m->missing.erase(m->missing.begin() + i);
+				break;
+			}
+	}
+}
+
+// Hands on packets in order, skips a gap once it has waited too long for it
+void DeliverVideo(Media* m) {
+	if (!m->videoStarted)
+		return;
+	DWORD now = Ms();
+	while (true) {
+		Slot& slot = m->slots[m->deliverSeq % REORDER_SLOTS];
+		if (slot.used && slot.seq == m->deliverSeq) {
+			Deliver(m, slot);
+			m->deliverSeq++;
+			m->stalledSince = 0;
+			continue;
+		}
+		if (m->deliverSeq == (uint16_t)(m->highestSeq + 1))
+			break;    // nothing after it yet
+		if (!m->stalledSince)
+			m->stalledSince = now;
+		if (now - m->stalledSince < (DWORD)GIVE_UP_MS)
+			break;
+		// Waited long enough: give up on the whole gap, up to the next packet that's here
+		unsigned int skipped = 0;
+		while (!(m->slots[m->deliverSeq % REORDER_SLOTS].used && m->slots[m->deliverSeq % REORDER_SLOTS].seq == m->deliverSeq) &&
+			m->deliverSeq != (uint16_t)(m->highestSeq + 1)) {
+			m->stats.unrecovered++;
+			m->deliverSeq++;
+			skipped++;
+		}
+		m->peaks.givenUp++;
+		if (skipped > m->peaks.longestGivenUp)
+			m->peaks.longestGivenUp = skipped;
+		while (!m->missing.empty() && (int16_t)(m->missing.front().seq - m->deliverSeq) < 0)
+			m->missing.pop_front();
+		m->stalledSince = 0;
+	}
+}
+
+void HandleRtp(Media* m, unsigned char* p, size_t length) {
+	m->stats.packets++;
+	m->stats.bytes += (unsigned int)length;
+	if ((p[1] & 0x7F) >= 64 && (p[1] & 0x7F) <= 95) {
+		m->stats.rtcp++;
+		return;
+	}
+	if (!m->srtpReady || length < 12 + m->in.tagLength)
+		return;
+	size_t header = 12 + 4 * (p[0] & 0x0F);
+	if (p[0] & 0x10) {
+		if (header + 4 > length)
+			return;
+		header += 4 + 4 * Get16(p + header + 2);
+	}
+	size_t end = length - m->in.tagLength;
+	if (header > end)
+		return;
+	unsigned int pt = p[1] & 0x7F;
+	uint16_t seq = (uint16_t)Get16(p + 2);
+	uint32_t ssrc = Get32(p + 8);
+
+	SsrcState* state = nullptr;
+	for (int i = 0; i < MAX_SSRCS && !state; i++)
+		if (m->ssrcs[i].used && m->ssrcs[i].ssrc == ssrc)
+			state = &m->ssrcs[i];
+	for (int i = 0; i < MAX_SSRCS && !state; i++)
+		if (!m->ssrcs[i].used) {
+			state = &m->ssrcs[i];
+			state->used = true;
+			state->ssrc = ssrc;
+			state->roc = 0;
+			state->highestSeq = seq;
+		}
+	if (!state) {
+		m->stats.unknownSsrc++;
+		return;
+	}
+	// Guess the rollover counter from the highest sequence number so far (RFC 3711 appendix A)
+	uint32_t roc = state->roc;
+	if (state->highestSeq < 32768) {
+		if (seq > state->highestSeq && seq - state->highestSeq > 32768)
+			roc--;
+	} else if (seq < state->highestSeq - 32768) {
+		roc++;
+	}
+
+	unsigned char rocBytes[4], mac[20];
+	Put32(rocBytes, roc);
+	mbedtls_md_hmac_reset(&m->in.hmac);
+	mbedtls_md_hmac_update(&m->in.hmac, p, end);
+	mbedtls_md_hmac_update(&m->in.hmac, rocBytes, 4);
+	mbedtls_md_hmac_finish(&m->in.hmac, mac);
+	if (memcmp(mac, p + end, m->in.tagLength) != 0) {
+		m->stats.authFailures++;
+		return;
+	}
+	int transportSeq = TransportSeq(m, p, length);
+	if (transportSeq >= 0 && m->arrivals.size() < 4 * TWCC_MAX_PACKETS) {
+		Arrival arrival;
+		arrival.seq = (uint16_t)transportSeq;
+		arrival.us = NowUs();
+		m->arrivals.push_back(arrival);
+	}
+	if (roc == state->roc + 1) {
+		state->roc = roc;
+		state->highestSeq = seq;
+	} else if (roc == state->roc && seq > state->highestSeq) {
+		state->highestSeq = seq;
+	}
+
+	unsigned char iv[16], stream[16];
+	memcpy(iv, m->in.salt, 14);
+	iv[14] = iv[15] = 0;
+	for (int i = 0; i < 4; i++)
+		iv[4 + i] ^= p[8 + i];
+	iv[8] ^= (unsigned char)(roc >> 24);
+	iv[9] ^= (unsigned char)(roc >> 16);
+	iv[10] ^= (unsigned char)(roc >> 8);
+	iv[11] ^= (unsigned char)roc;
+	iv[12] ^= (unsigned char)(seq >> 8);
+	iv[13] ^= (unsigned char)seq;
+	size_t offset = 0;
+	mbedtls_aes_crypt_ctr(&m->in.aes, end - header, &offset, iv, stream, p + header, p + header);
+
+	if ((int)pt == m->videoPt) {
+		m->stats.videoPackets++;
+		if (p[1] & 0x80)
+			m->stats.frames++;
+		AnalyzeVideo(m, p + header, end - header);
+		m->videoSsrc = ssrc;
+		ReceiveVideo(m, p + header, end - header, seq, Get32(p + 4), (p[1] & 0x80) != 0, false);
+	} else if ((int)pt == m->rtxPt) {
+		// RFC 4588: the original sequence number, then the original payload
+		m->stats.rtxPackets++;
+		if (end - header > 2)
+			ReceiveVideo(m, p + header + 2, end - header - 2, (uint16_t)Get16(p + header), Get32(p + 4), (p[1] & 0x80) != 0,
+				true);
+	} else if ((int)pt == m->audioPt) {
+		m->stats.audioPackets++;
+		if (m->audioSink)
+			m->audioSink(m->audioContext, p + header, end - header, seq);
+	} else {
+		m->stats.otherPackets++;
+	}
+}
+
+void HandlePacket(Media* m, unsigned char* p, size_t length, const sockaddr_in& from) {
+	if (!length)
+		return;
+	if (p[0] <= 3)
+		HandleStun(m, p, length, from);
+	else if (p[0] >= 20 && p[0] <= 63) {
+		if (m->dtlsQueue.size() < 64)
+			m->dtlsQueue.push_back(std::string((const char*)p, length));
+	} else if (p[0] >= 128 && p[0] <= 191)
+		HandleRtp(m, p, length);
+}
+
+bool CreateCertificate(Media* m, std::string& error) {
+	void* rng = TlsRandomContext();
+	mbedtls_pk_init(&m->key);
+	mbedtls_x509_crt_init(&m->cert);
+	int result = mbedtls_pk_setup(&m->key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+	if (!result)
+		result = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(m->key), mbedtls_ctr_drbg_random, rng);
+	if (result) {
+		error = "generating the DTLS key failed: " + TlsError(result);
+		return false;
+	}
+	mbedtls_x509write_cert writer;
+	mbedtls_x509write_crt_init(&writer);
+	mbedtls_x509write_crt_set_version(&writer, MBEDTLS_X509_CRT_VERSION_3);
+	mbedtls_x509write_crt_set_md_alg(&writer, MBEDTLS_MD_SHA256);
+	mbedtls_x509write_crt_set_subject_key(&writer, &m->key);
+	mbedtls_x509write_crt_set_issuer_key(&writer, &m->key);
+	mbedtls_mpi serial;
+	mbedtls_mpi_init(&serial);
+	unsigned char serialBytes[8];
+	RandomBytes(serialBytes, sizeof(serialBytes));
+	serialBytes[0] &= 0x7F;
+	mbedtls_mpi_read_binary(&serial, serialBytes, sizeof(serialBytes));
+	unsigned char der[1024];
+	result = mbedtls_x509write_crt_set_subject_name(&writer, "CN=XLuna");
+	if (!result) result = mbedtls_x509write_crt_set_issuer_name(&writer, "CN=XLuna");
+	if (!result) result = mbedtls_x509write_crt_set_serial(&writer, &serial);
+	if (!result) result = mbedtls_x509write_crt_set_validity(&writer, "20250101000000", "20450101000000");
+	if (!result) result = mbedtls_x509write_crt_der(&writer, der, sizeof(der), mbedtls_ctr_drbg_random, rng);
+	int length = result;
+	if (length > 0)
+		result = mbedtls_x509_crt_parse_der(&m->cert, der + sizeof(der) - length, length);
+	mbedtls_mpi_free(&serial);
+	mbedtls_x509write_crt_free(&writer);
+	if (result < 0) {
+		error = "creating the DTLS certificate failed: " + TlsError(result);
+		return false;
+	}
+	m->fingerprint = FingerprintOf(der + sizeof(der) - length, length);
+	return true;
+}
+
+bool ConfigureDtls(Media* m, bool isServer, std::string& error) {
+#if !defined(MBEDTLS_SSL_SRV_C)
+	if (isServer) {
+		error = "DTLS server mode requires MBEDTLS_SSL_SRV_C in mbedtls_user_config.h";
+		return false;
+	}
+#endif
+	mbedtls_ssl_config* conf = &m->conf;
+	int result = mbedtls_ssl_config_defaults(conf, isServer ? MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT,
+		MBEDTLS_SSL_TRANSPORT_DATAGRAM, MBEDTLS_SSL_PRESET_DEFAULT);
+	if (result) {
+		error = "DTLS config failed: " + TlsError(result);
+		return false;
+	}
+	if (isServer) {
+		// In server mode VERIFY_NONE skips CertificateRequest, so peer_cert would be NULL.
+		// VERIFY_OPTIONAL requests the client's self-signed cert without a CA chain; OnHandshakeDone checks the fingerprint.
+		mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+#if defined(MBEDTLS_SSL_SRV_C)
+		mbedtls_ssl_conf_cert_req_ca_list(conf, MBEDTLS_SSL_CERT_REQ_CA_LIST_DISABLED);
+#endif
+#if defined(MBEDTLS_SSL_DTLS_HELLO_VERIFY) && defined(MBEDTLS_SSL_SRV_C)
+		// Clear the default dummy cookie callbacks so HelloVerifyRequest is skipped (no MBEDTLS_SSL_COOKIE_C needed).
+		mbedtls_ssl_conf_dtls_cookies(conf, nullptr, nullptr, nullptr);
+#endif
+	} else {
+		// The server's certificate is self-signed, it's checked against the offer's fingerprint after the handshake
+		mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_NONE);
+	}
+	mbedtls_ssl_conf_rng(conf, mbedtls_ctr_drbg_random, TlsRandomContext());
+	mbedtls_ssl_conf_own_cert(conf, &m->cert, &m->key);
+	static const mbedtls_ssl_srtp_profile profiles[] = { MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
+		MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32, MBEDTLS_TLS_SRTP_UNSET };
+	mbedtls_ssl_conf_dtls_srtp_protection_profiles(conf, profiles);
+	mbedtls_ssl_conf_export_keys_ext_cb(conf, ExportKeys, m);
+	mbedtls_ssl_conf_handshake_timeout(conf, 500, 8000);
+	result = mbedtls_ssl_setup(&m->ssl, conf);
+	if (result) {
+		error = "DTLS setup failed: " + TlsError(result);
+		return false;
+	}
+	mbedtls_ssl_set_bio(&m->ssl, m, DtlsSend, DtlsReceive, nullptr);
+	mbedtls_ssl_set_timer_cb(&m->ssl, &m->timer, TimerSet, TimerGet);
+	mbedtls_ssl_set_mtu(&m->ssl, 1200);
+	m->dtlsServer = isServer;
+	return true;
+}
+
+}  // namespace
+
+Media* MediaInitTransport(std::string& error) {
+	Media* m = new Media;
+	m->socket = INVALID_SOCKET;
+	m->haveTarget = false;
+	m->lunaMode = false;
+	m->nextCandidate = 0;
+	m->channelSink = nullptr;
+	m->channelContext = nullptr;
+	m->nextTransaction = 0;
+	memset(m->transactions, 0, sizeof(m->transactions));
+	m->lastCheck = m->iceStart = 0;
+	m->checksSent = 0;
+	m->iceConnected = false;
+	m->dtlsServer = false;
+	m->keysExported = m->dtlsStarted = m->dtlsConnected = false;
+	m->dtlsStart = 0;
+	m->dataChannelBytes = 0;
+	m->srtpReady = false;
+	m->spsLogged = false;
+	m->videoPt = m->rtxPt = m->audioPt = -1;
+	m->videoSink = nullptr;
+	m->videoContext = nullptr;
+	m->audioSink = nullptr;
+	m->audioContext = nullptr;
+	m->slots = new Slot[REORDER_SLOTS];
+	for (int i = 0; i < REORDER_SLOTS; i++)
+		m->slots[i].used = false;
+	m->videoStarted = false;
+	m->deliverSeq = m->highestSeq = 0;
+	m->stalledSince = 0;
+	m->videoSsrc = 0;
+	m->received = m->cycles = m->baseSeq = m->lastExpected = m->lastReceived = 0;
+	RandomBytes(&m->ownSsrc, sizeof(m->ownSsrc));
+	m->rtcpIndex = 0;
+	m->lastPli = m->lastReport = 0;
+	m->lastRead = 0;
+	memset(&m->peaks, 0, sizeof(m->peaks));
+	memset(m->transactionSent, 0, sizeof(m->transactionSent));
+	m->sctp = nullptr;
+	m->inputStream = m->partialStream = -1;
+	m->inputReady = false;
+	m->input = nullptr;
+	m->twccId = 0;
+	m->twccStarted = false;
+	m->twccNext = 0;
+	m->twccCount = 0;
+	m->lastTwcc = 0;
+	memset(m->ssrcs, 0, sizeof(m->ssrcs));
+	memset(&m->stats, 0, sizeof(m->stats));
+	memset(&m->timer, 0, sizeof(m->timer));
+	RandomBytes(m->tieBreaker, sizeof(m->tieBreaker));
+	m->ufrag = RandomToken(8);
+	m->pwd = RandomToken(24);
+	mbedtls_ssl_init(&m->ssl);
+	mbedtls_ssl_config_init(&m->conf);
+
+	DWORD start = Ms();
+	if (!CreateCertificate(m, error)) {
+		MediaDestroy(m);
+		return nullptr;
+	}
+	Log("DTLS certificate generated in %u ms", Ms() - start);
+
+	if (!ConfigureDtls(m, false, error)) {
+		MediaDestroy(m);
+		return nullptr;
+	}
+	return m;
+}
+
+Media* MediaCreate(std::string& error) {
+	Media* m = MediaInitTransport(error);
+	if (!m) return nullptr;
+
+	m->socket = OpenSocket(SOCK_DGRAM, IPPROTO_UDP);
+	if (m->socket == INVALID_SOCKET) {
+		error = "the media socket couldn't be created";
+		MediaDestroy(m);
+		return nullptr;
+	}
+	// A video keyframe arrives as one burst, ask for room for several
+	int wanted = 1024 * 1024;
+	setsockopt(m->socket, SOL_SOCKET, SO_RCVBUF, (const char*)&wanted, sizeof(wanted));
+	unsigned short random;
+	RandomBytes(&random, sizeof(random));
+	sockaddr_in local;
+	memset(&local, 0, sizeof(local));
+	local.sin_family = AF_INET;
+	for (int attempt = 0; attempt < 20; attempt++) {
+		m->localPort = 50000 + (random + attempt * 7) % 10000;
+		local.sin_port = htons((u_short)m->localPort);
+		if (bind(m->socket, (sockaddr*)&local, sizeof(local)) == 0)
+			break;
+		m->localPort = 0;
+	}
+	if (!m->localPort) {
+		error = "no free UDP port for media";
+		MediaDestroy(m);
+		return nullptr;
+	}
+	u_long nonBlocking = 1;
+	ioctlsocket(m->socket, FIONBIO, &nonBlocking);
+	int bufferSize = 0, optionLength = sizeof(bufferSize);
+	getsockopt(m->socket, SOL_SOCKET, SO_RCVBUF, (char*)&bufferSize, &optionLength);
+	Log("Media socket on port %d, receive buffer %d KB", m->localPort, bufferSize / 1024);
+	return m;
+}
+
+const std::string& MediaUfrag(Media* m) { return m->ufrag; }
+const std::string& MediaPwd(Media* m) { return m->pwd; }
+const std::string& MediaFingerprint(Media* m) { return m->fingerprint; }
+int MediaLocalPort(Media* m) { return m->localPort; }
+bool MediaIceConnected(Media* m) { return m->iceConnected; }
+bool MediaDtlsConnected(Media* m) { return m->dtlsConnected; }
+const MediaStats& MediaGetStats(Media* m) { return m->stats; }
+const std::string& MediaFailure(Media* m) { return m->failure; }
+
+
+void MediaSetRemote(Media* m, const std::string& ufrag, const std::string& pwd, const std::string& fingerprint, int videoPt,
+	int rtxPt, int audioPt) {
+	m->remoteUfrag = ufrag;
+	m->remotePwd = pwd;
+	m->remoteFingerprint = fingerprint;
+	m->videoPt = videoPt;
+	m->rtxPt = rtxPt;
+	m->audioPt = audioPt;
+}
+
+void MediaSetTarget(Media* m, IN_ADDR address, int port) {
+	if (m->iceConnected)
+		return;
+	memset(&m->target, 0, sizeof(m->target));
+	m->target.sin_family = AF_INET;
+	m->target.sin_addr = address;
+	m->target.sin_port = htons((u_short)port);
+	if (!m->haveTarget)
+		m->iceStart = Ms();
+	m->haveTarget = true;
+	m->lastCheck = 0;
+}
+
+void MediaSetRemoteDescription(Media* media, const std::string& answerSdp) {
+	LunaAnswer ans;
+	std::string err;
+	if (ParseLunaAnswer(answerSdp, ans, err)) {
+		MediaSetLunaRemoteDescription(media, ans);
+	}
+}
+
+void MediaSetLunaRemoteDescription(Media* m, const LunaAnswer& answer) {
+	m->lunaMode = true;
+	if (_stricmp(answer.setup.c_str(), "active") == 0 && !m->dtlsServer) {
+		if (m->dtlsStarted) {
+			Log("DTLS already started, cannot switch to server role");
+		} else {
+			mbedtls_ssl_free(&m->ssl);
+			mbedtls_ssl_config_free(&m->conf);
+			mbedtls_ssl_init(&m->ssl);
+			mbedtls_ssl_config_init(&m->conf);
+			memset(&m->timer, 0, sizeof(m->timer));
+			m->keysExported = false;
+			std::string error;
+			if (!ConfigureDtls(m, true, error))
+				Fail(m, error);
+			else
+				Log("DTLS configured as server (remote setup:active)");
+		}
+	}
+	MediaSetRemote(m, answer.ufrag, answer.pwd, answer.fingerprint, answer.videoPt, answer.rtxPt, answer.audioPt);
+	if (answer.twccId) {
+		MediaSetTransportCc(m, answer.twccId);
+	}
+	m->candidates.clear();
+	for (size_t i = 0; i < answer.candidates.size(); i++) {
+		const LunaCandidate& c = answer.candidates[i];
+		if (_stricmp(c.protocol.c_str(), "udp") != 0)
+			continue;
+		IN_ADDR addr;
+		addr.S_un.S_addr = inet_addr(c.address.c_str());
+		if (addr.S_un.S_addr != INADDR_NONE && c.port > 0) {
+			MediaAddCandidate(m, addr, c.port);
+		}
+	}
+}
+
+void MediaAddCandidate(Media* m, IN_ADDR address, int port) {
+	sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr = address;
+	sa.sin_port = htons((u_short)port);
+	m->candidates.push_back(sa);
+	if (!m->haveTarget) {
+		m->target = sa;
+		m->iceStart = Ms();
+		m->haveTarget = true;
+		m->lastCheck = 0;
+	}
+}
+
+void MediaSetChannelSink(Media* m, ChannelSink sink, void* context) {
+	m->channelSink = sink;
+	m->channelContext = context;
+}
+
+bool MediaSctpEstablished(Media* m) {
+	return m->sctp && SctpEstablished(m->sctp);
+}
+
+int MediaOpenChannel(Media* m, const char* label, int reliabilityMode, int reliabilityValue, int streamId) {
+	if (!m->sctp) return -1;
+	unsigned char channelType = SCTP_CHANNEL_RELIABLE;
+	if (reliabilityMode == 1)
+		channelType = SCTP_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED;
+	else if (reliabilityMode == 2)
+		channelType = SCTP_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED;
+	else if (reliabilityMode == 0x81 || reliabilityMode == 0x82 || reliabilityMode == 0x01 || reliabilityMode == 0x02 || reliabilityMode == 0x80)
+		channelType = (unsigned char)reliabilityMode;
+	uint32_t param = reliabilityValue > 0 ? (uint32_t)reliabilityValue : 0;
+	return SctpOpenChannelEx(m->sctp, label, channelType, param, streamId);
+}
+
+bool MediaChannelOpen(Media* m, int stream) {
+	return m->sctp && SctpChannelOpen(m->sctp, stream);
+}
+
+bool MediaChannelSend(Media* m, int stream, const unsigned char* data, size_t length) {
+	if (!m->sctp) return false;
+	return SctpSend(m->sctp, stream, data, length);
+}
+
+void Peak(unsigned int& peak, DWORD start) {
+	DWORD took = Ms() - start;
+	if (took > peak)
+		peak = took;
+}
+
+bool MediaPoll(Media* m, unsigned int timeoutMs) {
+	DWORD end = Ms() + timeoutMs;
+	unsigned char buffer[2048];
+	do {
+		if (!m->failure.empty())
+			return false;
+		DWORD now = Ms();
+		if (m->haveTarget) {
+			if (!m->iceConnected) {
+				if (now - m->lastCheck >= (m->checksSent < 50 ? 100u : 500u))
+					SendCheck(m);
+				if (now - m->iceStart > ICE_TIMEOUT_MS)
+					Fail(m, "the server never answered the ICE checks");
+			} else if (now - m->lastCheck >= 2500) {
+				SendCheck(m);    // consent freshness, keeps the NAT mapping open too
+			}
+		}
+		DWORD section = Ms();
+		if (m->iceConnected && m->failure.empty())
+			DriveDtls(m);
+		Peak(m->peaks.dtlsMs, section);
+		if (m->srtpReady) {
+			section = Ms();
+			DeliverVideo(m);
+			Peak(m->peaks.deliverMs, section);
+			section = Ms();
+			bool nackDue = false;
+			for (size_t i = 0; i < m->missing.size() && !nackDue; i++)
+				nackDue = now - m->missing[i].lastNack >= (DWORD)NACK_RETRY_MS && m->missing[i].tries < NACK_TRIES;
+			if (nackDue || now - m->lastReport >= (DWORD)REPORT_INTERVAL_MS)
+				SendFeedback(m, false);
+			if (m->twccId && (now - m->lastTwcc >= (DWORD)TWCC_INTERVAL_MS || m->arrivals.size() >= TWCC_MAX_PACKETS))
+				SendTransportFeedback(m);
+			Peak(m->peaks.feedbackMs, section);
+		}
+		section = Ms();
+		if (m->sctp) {
+			SctpPoll(m->sctp);
+			if (!m->lunaMode) {
+				if (SctpEstablished(m->sctp) && m->inputStream < 0) {
+					m->inputStream = SctpOpenChannel(m->sctp, "input_channel_v1", 0);
+					m->partialStream = SctpOpenChannel(m->sctp, "input_channel_partially_reliable", 300);
+				}
+				if (!m->inputReady && m->inputStream >= 0 && SctpChannelOpen(m->sctp, m->inputStream)) {
+					m->inputReady = true;
+					Log("Input channel open");
+				}
+			}
+		}
+		Peak(m->peaks.sctpMs, section);
+
+		DWORD left = end - Ms();
+		if ((LONG)left < 0)
+			left = 0;
+		fd_set readable;
+		FD_ZERO(&readable);
+		FD_SET(m->socket, &readable);
+		timeval wait = { 0, (long)((left < 10 ? left : 10) * 1000) };
+		// The longest time nothing was read: packets pile up in the socket buffer meanwhile
+		DWORD before = Ms();
+		if (m->lastRead && before - m->lastRead > m->peaks.stallMs)
+			m->peaks.stallMs = before - m->lastRead;
+		if (select(0, &readable, NULL, NULL, &wait) > 0) {
+			section = Ms();
+			unsigned int batch = 0;
+			while (true) {
+				sockaddr_in from;
+				int fromLength = sizeof(from);
+				int received = recvfrom(m->socket, (char*)buffer, sizeof(buffer), 0, (sockaddr*)&from, &fromLength);
+				if (received <= 0)
+					break;
+				HandlePacket(m, buffer, (size_t)received, from);
+				batch++;
+			}
+			if (batch > m->peaks.batch)
+				m->peaks.batch = batch;
+			Peak(m->peaks.packetsMs, section);
+			if (m->srtpReady)
+				DeliverVideo(m);
+		}
+		m->lastRead = Ms();
+	} while ((LONG)(end - Ms()) > 0);
+	return m->failure.empty();
+}
+
+MediaPeaks MediaTakePeaks(Media* m) {
+	MediaPeaks peaks = m->peaks;
+	memset(&m->peaks, 0, sizeof(m->peaks));
+	return peaks;
+}
+
+void MediaSetInput(Media* m, InputEncoder* encoder) {
+	m->input = encoder;
+}
+
+bool MediaInputReady(Media* m) {
+	return m->inputReady;
+}
+
+bool MediaTakeSctpStats(Media* m, SctpStats& stats) {
+	if (!m->sctp)
+		return false;
+	stats = SctpTakeStats(m->sctp);
+	return true;
+}
+
+bool MediaSendInput(Media* m, const std::string& packet) {
+	if (!m->inputReady || !m->sctp)
+		return false;
+	return SctpSend(m->sctp, m->inputStream, (const unsigned char*)packet.data(), packet.size());
+}
+
+bool MediaOpenInputChannel(Media* m, const char* label, int lifetimeMs) {
+	if (!m->sctp) return false;
+	int stream = SctpOpenChannel(m->sctp, label, lifetimeMs);
+	if (stream < 0) return false;
+	m->inputStream = stream;
+	return true;
+}
+
+void MediaSetTransportCc(Media* m, int extensionId) {
+	m->twccId = extensionId;
+}
+
+bool MediaRequestKeyframe(Media* m) {
+	if (!m->srtpReady || !m->videoStarted || Ms() - m->lastPli < (DWORD)PLI_INTERVAL_MS)
+		return false;
+	m->lastPli = Ms();
+	SendFeedback(m, true);
+	return true;
+}
+
+void MediaSetVideoSink(Media* m, VideoSink sink, void* context) {
+	m->videoSink = sink;
+	m->videoContext = context;
+}
+
+void MediaSetAudioSink(Media* m, AudioSink sink, void* context) {
+	m->audioSink = sink;
+	m->audioContext = context;
+}
+
+void MediaDestroy(Media* m) {
+	if (!m)
+		return;
+	SctpDestroy(m->sctp);
+	if (m->dtlsConnected)
+		mbedtls_ssl_close_notify(&m->ssl);
+	if (m->srtpReady) {
+		mbedtls_aes_free(&m->in.aes);
+		mbedtls_md_free(&m->in.hmac);
+		mbedtls_aes_free(&m->rtcpOut.aes);
+		mbedtls_md_free(&m->rtcpOut.hmac);
+	}
+	delete[] m->slots;
+	mbedtls_ssl_free(&m->ssl);
+	mbedtls_ssl_config_free(&m->conf);
+	mbedtls_x509_crt_free(&m->cert);
+	mbedtls_pk_free(&m->key);
+	if (m->socket != INVALID_SOCKET)
+		closesocket(m->socket);
+	delete m;
+}
