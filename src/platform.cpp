@@ -92,7 +92,7 @@ void LogInit() {
 	XSetThreadProcessor(writer, 1);
 	ResumeThread(writer);
 	// First line of every log, so a log someone shares says which version wrote it
-	Log("XLuna v%s, built %s%s", XLUNA_VERSION, __DATE__, GFN_DEVELOPER_OPTIONS ? ", developer build" : "");
+	Log("XLuna v%s, built %s%s", XLUNA_VERSION, __DATE__, XLUNA_DEVELOPER_OPTIONS ? ", developer build" : "");
 }
 
 void Log(const char* format, ...) {

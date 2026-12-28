@@ -449,7 +449,30 @@ bool IsRunning(const Game& game) {
 	return false;
 }
 
-void Tile(const Game& game, float x, float y) {
+
+	void TileEx(const Game& game, float x, float y, float w, float h) {
+		if (y > 1080 || y + h < 0 || x > 1920 || x + w < 0) {
+			if (y < 1080 + 2 * GRID_ROW && y + h > -GRID_ROW && x < 1920 + 4 * w)
+				ImagesGet(CatalogImageUrl(game.art, TILE_PICTURE));
+			return;
+		}
+		TileArt(game, x, y, w, h, 10);
+		Shape(Box(x, y + h - 90 * (h / TILE_H), w, 90 * (h / TILE_H), 0, 10).Vertical(0x00000000, 0xD0000000));
+		Text(x + 18 * (w / TILE_W), y + h - 42 * (h / TILE_H), TILE, Fit(TILE, game.title, w - 36 * (w / TILE_W)).c_str(), TEXT);
+		std::string chip = StoreChip(game.store);
+		if (!chip.empty()) {
+			float cw = TextWidth(CHIP, chip.c_str()) + 24;
+			Rect(x + w - 14 - cw, y + 14, cw, 26, 0x8C000000, 13);
+			TextMiddle(x + w - 14 - cw, y + 27, cw, CHIP, chip.c_str(), TEXT);
+		}
+		if (IsRunning(game)) {
+			float cw = TextWidth(CHIP, "RUNNING") + 24;
+			Rect(x + 14, y + 14, cw, 26, ACCENT, 13);
+			TextMiddle(x + 14, y + 27, cw, CHIP, "RUNNING", ON_ACCENT);
+		}
+	}
+
+	void Tile(const Game& game, float x, float y) {
 	if (y > 1080 || y + TILE_H < 0 || x > 1920 || x + TILE_W < 0) {
 		// Close to the screen: fetch the picture now, so it's there when it scrolls in
 		if (y < 1080 + 2 * GRID_ROW && y + TILE_H > -GRID_ROW && x < 1920 + 4 * TILE_W)
@@ -780,7 +803,7 @@ void DrawHome() {
 				// Dynamic zoom/focus scaling for selected tile
 				float scale = (c == column) ? 1.5f : 1.0f;
 				float tileY = y + 56 + (TILE_H * (1 - scale)) / 2;
-				Tile(*games[c], tileX, tileY, TILE_W * scale, TILE_H * scale);
+				TileEx(*games[c], tileX, tileY, TILE_W * scale, TILE_H * scale);
 			}
 		}
 		y += ROW_H;
