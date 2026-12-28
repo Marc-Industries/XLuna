@@ -773,8 +773,15 @@ void DrawHome() {
 			int first = column - 3 < 0 ? 0 : column - 3;
 			if (row != homeRow)
 				homeScroll[row].To(first * (TILE_W + TILE_GAP), 14);
-			for (int c = 0; c < n; c++)
-				Tile(*games[c], GRID_X + c * (TILE_W + TILE_GAP) - homeScroll[row].value, y + 56);
+			// Horizontal carousel with smooth scrolling
+			float scrollX = homeScroll[row].value;
+			for (int c = 0; c < n; c++) {
+				float tileX = GRID_X + c * (TILE_W + TILE_GAP) - scrollX;
+				// Dynamic zoom/focus scaling for selected tile
+				float scale = (c == column) ? 1.5f : 1.0f;
+				float tileY = y + 56 + (TILE_H * (1 - scale)) / 2;
+				Tile(*games[c], tileX, tileY, TILE_W * scale, TILE_H * scale);
+			}
 		}
 		y += ROW_H;
 	}

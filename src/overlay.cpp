@@ -272,11 +272,11 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	last = buttons;
 	swallow &= pad.wButtons;
 
-	const WORD combo = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
-	bool comboPressed = (buttons & combo) == combo && (pressed & combo);
+	const WORD menuToggleCombo = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
+	bool menuTogglePressed = (buttons & menuToggleCombo) == menuToggleCombo && (pressed & menuToggleCombo);
 	bool wasGamepad = !v.menu && !v.cursor && !v.keyboard && !v.confirmExit;
 
-	if (comboPressed) {
+	if (menuTogglePressed) {
 		ReleaseAll(sink);
 		v.menu = !v.menu && !v.confirmExit;
 		v.menuRow = 0;
