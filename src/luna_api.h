@@ -133,9 +133,11 @@ enum LunaDevicePollOutcome {
 // Credentials and cookies stay in memory only and are never written to disk.
 bool LunaDeviceLogin(LunaAccount& account);
 bool LunaSignIn(LunaAccount& account, std::string& error);
+bool LunaSignIn(LunaAccount& account, std::string& error, bool* authRejected);
 bool LunaFetchShelves(const LunaAccount& account, std::vector<LunaShelf>& shelves, std::string& error);
 bool LunaFetchGameDetail(const LunaAccount& account, LunaGame& game, std::string& error);
 std::vector<LunaRegion> LunaMeasureRegions(const LunaAccount& account);
+int LunaPingRegion(const std::string& origin, const LunaRegion& region);
 bool LunaIsPinChallengeRequired(const LunaAccount& account, bool& required, std::string& error);
 bool LunaCreateSessionJob(const LunaAccount& account, const LunaGame& game, const std::string& offerSdp,
 	const std::vector<std::string>& requestedChannels, const std::vector<LunaRegion>& regions,

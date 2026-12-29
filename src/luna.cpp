@@ -12,6 +12,7 @@
 #include "overlay.h"
 #include "settings.h"
 #include "catalog.h"
+#include "metadata.h"
 #include "update.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,10 +29,12 @@ const DWORD PAD_IDLE_RESEND_MS = 500;
 const DWORD MOUSE_MIN_INTERVAL_MS = 8;
 const DWORD STATS_INTERVAL_MS = 5000;
 const DWORD CONNECT_TIMEOUT_MS = 45000;
-const DWORD SILENT_TIMEOUT_MS = 15000;
+const DWORD SILENT_TIMEOUT_MS = 6000;
 const DWORD JOB_PENDING_TIMEOUT_MS = 180000;
 const DWORD JOB_QUEUED_TIMEOUT_MS = 1800000;
 const DWORD ERROR_DISPLAY_MS = 2500;
+const size_t METADATA_INITIAL_BATCH = 6;
+const DWORD METADATA_INITIAL_BUDGET_MS = 6000;
 
 struct PendingBytes {
 	DWORD dueMs;
@@ -45,6 +48,10 @@ struct LunaSessionState {
 	int inputStream;
 	int clientStream;
 	bool sctpChannelsRequested;
+	bool sctpWasEstablished;
+	bool inputChannelWasOpen;
+	bool clientChannelWasOpen;
+	bool sessionClosedByServer;
 	bool clientStartupSent;
 	bool sawVideo;
 	int displayRetriesSent;
@@ -190,13 +197,61 @@ LunaDisplayRequest BuildDisplayRequest(const Settings& settings) {
 }
 
 std::string FindPreferredRegion(const Settings& settings, const std::vector<LunaRegion>& regions) {
-	if (settings.serverProvider != "LUNA" || settings.server.empty())
+	if (settings.serverProvider != "LUNA" || settings.server.empty() || settings.server == "Auto")
 		return std::string();
 	for (size_t i = 0; i < regions.size(); i++) {
 		if (regions[i].region == settings.server)
 			return regions[i].region;
 	}
 	return std::string();
+}
+
+struct LunaPingContext {
+	CRITICAL_SECTION lock;
+	bool ready;
+	std::string origin;
+	std::vector<LunaRegion> regions;
+};
+
+int PingRegionCallback(void* context, const std::string& regionName) {
+	LunaPingContext* ctx = (LunaPingContext*)context;
+	if (!ctx || !ctx->ready)
+		return -1;
+	std::string origin;
+	LunaRegion target;
+	bool found = false;
+	EnterCriticalSection(&ctx->lock);
+	origin = ctx->origin;
+	if (regionName.empty() || regionName == "Auto") {
+		if (!ctx->regions.empty()) {
+			// Regions are sorted by latency; ping the fastest measured (or first) region.
+			target = ctx->regions[0];
+			found = true;
+		}
+	} else {
+		for (size_t i = 0; i < ctx->regions.size(); i++) {
+			if (ctx->regions[i].region == regionName) {
+				target = ctx->regions[i];
+				found = true;
+				break;
+			}
+		}
+	}
+	LeaveCriticalSection(&ctx->lock);
+	if (!found)
+		return -1;
+	int ms = LunaPingRegion(origin, target);
+	if (ms >= 0) {
+		EnterCriticalSection(&ctx->lock);
+		for (size_t i = 0; i < ctx->regions.size(); i++) {
+			if (ctx->regions[i].region == target.region) {
+				ctx->regions[i].latencyMs = ms;
+				break;
+			}
+		}
+		LeaveCriticalSection(&ctx->lock);
+	}
+	return ms;
 }
 
 void BuildCatalogGames(const std::vector<LunaShelf>& shelves, std::vector<Game>& games,
@@ -228,6 +283,9 @@ void BuildCatalogGames(const std::vector<LunaShelf>& shelves, std::vector<Game>&
 			dst.hero = !src.imageLandscape.empty() ? src.imageLandscape : src.imagePortrait;
 			dst.description = src.description;
 			dst.genres = FormatGenres(src.genres);
+			dst.developer = src.developer;
+			dst.publisher = src.publisher;
+			dst.metacritic = -1;
 
 			GameStore gs;
 			gs.appId = appId;
@@ -253,6 +311,53 @@ bool FindLunaGame(const std::vector<LunaGame>& lunaGames, const std::string& app
 	return false;
 }
 
+bool GameNeedsMetadata(const Game& g) {
+	return g.description.size() < 40 || g.developer.empty() || g.publisher.empty() || g.metacritic < 0;
+}
+
+void EnrichCatalogBatch(std::vector<Game>& games, size_t maxCount, DWORD budgetMs) {
+	DWORD start = Ms();
+	size_t enriched = 0;
+	for (size_t i = 0; i < games.size() && enriched < maxCount && !g_quitRequested; i++) {
+		if (Ms() - start >= budgetMs) {
+			Log("Metadata: initial batch budget (%u ms) reached after %u games",
+				(unsigned)budgetMs, (unsigned)enriched);
+			break;
+		}
+		if (!GameNeedsMetadata(games[i]))
+			continue;
+		MetadataEnrichGame(games[i]);
+		enriched++;
+	}
+	if (enriched > 0)
+		Log("Metadata: enriched %u catalog games in %u ms", (unsigned)enriched, (unsigned)(Ms() - start));
+}
+
+void UpdateLibraryMetadata(Game* libGame, const LunaGame& detail) {
+	if (!libGame)
+		return;
+	if (!detail.description.empty() && libGame->description.size() < detail.description.size())
+		libGame->description = detail.description;
+	if (!detail.developer.empty() && libGame->developer.empty())
+		libGame->developer = detail.developer;
+	if (!detail.publisher.empty() && libGame->publisher.empty())
+		libGame->publisher = detail.publisher;
+	if (!detail.imageLandscape.empty() && libGame->hero.empty())
+		libGame->hero = detail.imageLandscape;
+	if (libGame->genres.empty() && !detail.genres.empty())
+		libGame->genres = FormatGenres(detail.genres);
+	if (GameNeedsMetadata(*libGame))
+		MetadataEnrichGame(*libGame);
+}
+
+Game* FindLibraryGame(std::vector<Game>& library, const std::string& appId) {
+	for (size_t i = 0; i < library.size(); i++) {
+		if (library[i].appId == appId)
+			return &library[i];
+	}
+	return NULL;
+}
+
 std::string SyncShelves(const LunaAccount& account, std::vector<Game>& games, std::vector<LunaGame>& lunaGames) {
 	std::vector<LunaShelf> shelves;
 	std::string error;
@@ -262,6 +367,7 @@ std::string SyncShelves(const LunaAccount& account, std::vector<Game>& games, st
 		return "Aggiornamento fallito";
 	}
 	BuildCatalogGames(shelves, games, lunaGames);
+	EnrichCatalogBatch(games, METADATA_INITIAL_BATCH, METADATA_INITIAL_BUDGET_MS);
 	char note[64];
 	_snprintf(note, sizeof(note), "%u giochi", (unsigned)games.size());
 	note[sizeof(note) - 1] = 0;
@@ -536,6 +642,7 @@ void PumpLunaInput(LunaSessionState& state) {
 		memset(&xstate, 0, sizeof(xstate));
 
 	OverlayInputSink sink = MakeLunaOverlaySink(state);
+	// L3 + R3 toggles mouse mode directly; the overlay menu uses hold-Back (1.5 s) so both work without conflicts.
 	const WORD toggleButtons = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
 	bool toggle = (xstate.Gamepad.wButtons & toggleButtons) == toggleButtons;
 	if (toggle && !state.comboLatched) {
@@ -595,7 +702,8 @@ void LogLunaStats(const LunaSessionState& state) {
 }
 
 void DetachLunaGamepad(LunaSessionState& state) {
-	if (!state.media || !state.gamepadConnected || state.inputStream < 0 || !MediaChannelOpen(state.media, state.inputStream))
+	if (!state.media || !state.gamepadConnected || !MediaSctpEstablished(state.media) ||
+		state.inputStream < 0 || !MediaChannelOpen(state.media, state.inputStream))
 		return;
 	XINPUT_GAMEPAD neutral;
 	memset(&neutral, 0, sizeof(neutral));
@@ -800,6 +908,10 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 	state.inputStream = -1;
 	state.clientStream = -1;
 	state.sctpChannelsRequested = false;
+	state.sctpWasEstablished = false;
+	state.inputChannelWasOpen = false;
+	state.clientChannelWasOpen = false;
+	state.sessionClosedByServer = false;
 	state.clientStartupSent = false;
 	state.sawVideo = false;
 	state.displayRetriesSent = 0;
@@ -855,6 +967,23 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 			MediaRequestKeyframe(media);
 
 		PumpLunaChannels(state);
+		if (MediaSctpEstablished(media))
+			state.sctpWasEstablished = true;
+		if (state.inputStream >= 0 && MediaChannelOpen(media, state.inputStream))
+			state.inputChannelWasOpen = true;
+		if (state.clientStream >= 0 && MediaChannelOpen(media, state.clientStream))
+			state.clientChannelWasOpen = true;
+		if (state.sctpWasEstablished && !MediaSctpEstablished(media)) {
+			Log("Luna: SCTP association closed by server, ending stream");
+			state.sessionClosedByServer = true;
+			break;
+		}
+		if ((state.inputChannelWasOpen && !MediaChannelOpen(media, state.inputStream)) ||
+			(state.clientChannelWasOpen && !MediaChannelOpen(media, state.clientStream))) {
+			Log("Luna: data channel closed by server, ending stream");
+			state.sessionClosedByServer = true;
+			break;
+		}
 		PumpLunaInput(state);
 
 		unsigned int videoPackets = MediaGetStats(media).videoPackets;
@@ -893,6 +1022,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 	MediaDestroy(media);
 
 	bool leaveRunning = g_leaveRunning;
+	g_leaveRunning = false;
 	if (!leaveRunning && !job.sessionId.empty()) {
 		Log("Luna terminating session %s", job.sessionId.c_str());
 		LunaTerminateSession(account, job.sessionId);
@@ -902,6 +1032,8 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 
 	if (leaveRunning)
 		ShowTransientStatus("Gioco lasciato in esecuzione su Luna", 1500);
+	else if (state.sessionClosedByServer)
+		ShowTransientStatus("Sessione terminata dal server Luna", 1500);
 	else if (state.streamWentSilent)
 		ShowTransientStatus("Streaming interrotto: nessun video ricevuto", ERROR_DISPLAY_MS);
 	else if (!state.connectedAtMs && !g_quitRequested)
@@ -917,6 +1049,7 @@ void LunaRun() {
 		UiSetStatus("Rete/TLS non disponibile");
 		return;
 	}
+	MetadataInit();
 
 	Settings settings = SettingsLoad();
 	if (settings.checkUpdates)
@@ -927,19 +1060,42 @@ void LunaRun() {
 	bool signedIn = false;
 	bool loaded = LunaLoadAccount(account, authError);
 	if (loaded) {
-		UiSetStatus("Verifica accesso salvato");
-		authError.clear();
-		if (LunaSignIn(account, authError)) {
-			if (g_quitRequested)
+		bool authRejected = false;
+		for (int attempt = 0; attempt < 3 && !g_quitRequested; attempt++) {
+			UiSetStatus(attempt == 0 ? "Verifica accesso salvato" : "Nuovo tentativo accesso salvato...");
+			authError.clear();
+			authRejected = false;
+			if (LunaSignIn(account, authError, &authRejected)) {
+				if (g_quitRequested)
+					return;
+				signedIn = true;
+				std::string saveError;
+				if (!LunaSaveAccount(account, saveError))
+					Log("Luna auth: warning, could not refresh saved session: %s", saveError.c_str());
+				break;
+			}
+			if (authRejected)
+				break;
+			Log("Luna auth: transient sign-in failure (%s), attempt %d/3",
+				authError.empty() ? "error" : authError.c_str(), attempt + 1);
+			if (attempt < 2)
+				SleepInterruptible(1500 * (attempt + 1));
+		}
+		if (!signedIn && !g_quitRequested) {
+			if (authRejected) {
+				Log("Luna auth: saved session rejected (%s), erasing and starting device login",
+					authError.empty() ? "error" : authError.c_str());
+				LunaEraseSavedAccount();
+			} else {
+				Log("Luna auth: keeping saved session after transient error (%s)",
+					authError.empty() ? "error" : authError.c_str());
+				char msg[260];
+				_snprintf(msg, sizeof(msg), "Connessione a Luna fallita (sessione salvata mantenuta): %s",
+					authError.empty() ? "rete non disponibile" : authError.c_str());
+				msg[sizeof(msg) - 1] = 0;
+				UiSetStatus(msg);
 				return;
-			signedIn = true;
-			std::string saveError;
-			if (!LunaSaveAccount(account, saveError))
-				Log("Luna auth: warning, could not refresh saved session: %s", saveError.c_str());
-		} else {
-			Log("Luna auth: saved session rejected (%s), erasing and starting device login",
-				authError.empty() ? "error" : authError.c_str());
-			LunaEraseSavedAccount();
+			}
 		}
 	} else {
 		Log("Luna auth: no usable saved session (%s), starting device login",
@@ -957,6 +1113,11 @@ void LunaRun() {
 		}
 		if (g_quitRequested)
 			return;
+
+		// Persist the registered refresh token/cookies immediately so a transient error below doesn't lose login.
+		std::string initialSaveError;
+		if (!LunaSaveAccount(account, initialSaveError))
+			Log("Luna auth: warning, could not save initial session: %s", initialSaveError.c_str());
 
 		authError.clear();
 		UiSetStatus("Inizializzazione sessione Luna");
@@ -977,11 +1138,24 @@ void LunaRun() {
 	UiSetStatus("Misura latenza regioni Luna");
 	std::vector<LunaRegion> regions = LunaMeasureRegions(account);
 	account.regions = regions;
+	static LunaPingContext pingCtx;
+	if (!pingCtx.ready) {
+		InitializeCriticalSection(&pingCtx.lock);
+		pingCtx.ready = true;
+	}
 	if (!regions.empty()) {
-		std::vector<std::string> regionNames;
-		for (size_t i = 0; i < regions.size(); i++)
-			regionNames.push_back(regions[i].region);
-		UiSetServers("LUNA", regionNames);
+		EnterCriticalSection(&pingCtx.lock);
+		pingCtx.origin = account.market.origin;
+		pingCtx.regions = regions;
+		LeaveCriticalSection(&pingCtx.lock);
+		std::vector<ServerRegionInfo> regionInfos;
+		for (size_t i = 0; i < regions.size(); i++) {
+			ServerRegionInfo info;
+			info.name = regions[i].region;
+			info.latencyMs = regions[i].latencyMs;
+			regionInfos.push_back(info);
+		}
+		UiSetServerRegions("LUNA", regionInfos, PingRegionCallback, &pingCtx);
 		Log("Luna regions measured: %u", (unsigned)regions.size());
 	}
 
@@ -1032,10 +1206,6 @@ void LunaRun() {
 			UiSetSyncNote(SyncShelves(account, library, lunaGames));
 			continue;
 		}
-		if (choice.action == MENU_CONNECT) {
-			UiSetConnectNote("Non supportato per Amazon Luna");
-			continue;
-		}
 		if (choice.action == MENU_LOAD_ALL) {
 			continue;
 		}
@@ -1057,6 +1227,7 @@ void LunaRun() {
 			g_quitRequested = false;
 			g_leaveRunning = false;
 		}
+		UpdateLibraryMetadata(FindLibraryGame(library, choice.appId), chosen);
 	}
 }
 

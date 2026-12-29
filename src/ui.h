@@ -33,7 +33,6 @@ enum MenuAction {
 	MENU_SIGN_OUT,
 	MENU_UPDATE,      // the player confirmed installing the newer release (update.h)
 	MENU_SYNC,        // Settings, Sync library: the worker syncs the linked stores and comes back to the menu
-	MENU_CONNECT,     // Settings, Connect account: store is set, the worker links it and comes back to the menu
 	MENU_BENCHMARK,   // run the decoder benchmark on game:\record.avc (developer option)
 	MENU_QUIT
 };
@@ -41,23 +40,22 @@ struct MenuResult {
 	MenuAction action;
 	std::string appId, title;
 	bool resume;      // MENU_PLAY: pick up the session left running (UiSetRunning) instead of starting one
-	std::string store;    // MENU_CONNECT: EPIC, UPLAY, XBOX...
 };
 // The game left running in the cloud (its appId, empty if none), before UiChooseGame: it goes first on Home and its page
 // offers RESUME
 void UiSetRunning(const std::string& appId);
 // What the last library sync did, for its row in Settings
 void UiSetSyncNote(const std::string& note);
-// Connect account: the stores already linked (STEAM, UPLAY...), and what the last link did
-void UiSetLinkedStores(const std::vector<std::string>& stores);
 // The server regions the login's provider offers (catalog.h, Region), for Settings, Stream, Server: Auto, then these.
 // provider is the login's (NVIDIA, ABYA...): a region saved under another provider shows as Auto.
+struct ServerRegionInfo {
+	std::string name;
+	int latencyMs;  // -1 if unknown or unreachable
+};
+typedef int (*ServerPingCallback)(void* context, const std::string& regionName);
 void UiSetServers(const std::string& provider, const std::vector<std::string>& names);
-void UiSetConnectNote(const std::string& note);
-// The screen with the store's sign-in page as a QR code, while the worker waits for the link. B cancels it, which
-// UiLinkCancelled reports. An empty url hides it.
-void UiShowLink(const std::string& storeName, const std::string& url, const std::string& line);
-bool UiLinkCancelled();
+void UiSetServerRegions(const std::string& provider, const std::vector<ServerRegionInfo>& regions,
+	ServerPingCallback pingFn, void* pingContext);
 // The store's name as people know it (STEAM: Steam)
 std::string UiStoreName(const std::string& store);
 MenuResult UiChooseGame(const std::vector<Game>* library, const std::vector<Game>* all, bool allLoaded);

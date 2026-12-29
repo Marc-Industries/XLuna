@@ -16,7 +16,7 @@
 #include <string.h>
 
 // XLuna screens, drawn on the GPU (draw.cpp) in the 1920x1080 layout: Home, Library, All games, Settings,
-// game details, sign-in/status screens and the in-stream Back + Start menu and keyboard.
+// game details, sign-in/status screens and the in-stream hold-Back menu and keyboard.
 
 namespace {
 
@@ -26,7 +26,10 @@ using namespace Draw;
 const DWORD BG = 0xFF0C081A, SURFACE = 0xFF16102E, SURFACE2 = 0xFF211942, LINE = 0xFF31285E;
 const DWORD TEXT = 0xFFF5F7FB, MUTED = 0xFFA8B5C9, DIM = 0xFF687994;
 const DWORD ACCENT = 0xFFC047FF, TEAL = 0xFF9147FF, DANGER = 0xFFFF4771, WARN = 0xFFFFB847;
+const DWORD PING_GOOD = 0xFF22C55E, PING_GOOD_BG = 0xFF112E22, PING_WARN_BG = 0xFF3A2A10;
+const DWORD AUTO_BADGE = 0xFF20C4D9, AUTO_BADGE_BG = 0xFF103038;
 const DWORD ON_ACCENT = 0xFFF5F7FB, DANGER_BG = 0xFF3B1A2A, ACCENT_BG = 0xFF3D1A3D;
+const DWORD BRAND_GREEN = 0xFF7ED957, BRAND_TEAL = 0xFF1CC89A;
 const DWORD BUTTON_A = 0xFFC047FF, BUTTON_B = 0xFFE5534B, BUTTON_X = 0xFF4A8FE7, BUTTON_Y = 0xFF20C4D9;
 
 DWORD Alpha(DWORD color, float alpha) {
@@ -52,12 +55,16 @@ std::vector<std::string> providerNames;    // the sign-in screen's logins, under
 bool pickingProvider;                       // the login list shows, under stateLock
 volatile bool providerPicked, codeBack;
 std::string syncNote;                       // what the last library sync did, under stateLock
-std::string connectNote;                    // what the last link did, under stateLock
-std::vector<std::string> linkedStores;      // STEAM, UPLAY...: linked to the account, under stateLock
 std::string serversOf;                      // whose server regions these are (Amazon Luna, ABYA...), under stateLock
 std::vector<std::string> servers;           // the regions Server steps through after Auto, under stateLock
-std::string linkStore, linkUrl, linkLine;   // the link screen, under stateLock; shown while linkUrl isn't empty
-volatile bool linkCancelled;
+std::vector<ServerRegionInfo> serverRegions; // regions with cached latencyMs (-1 unknown/unreachable), under stateLock
+ServerPingCallback serverPingFn;            // live HTTP ping callback ("" = Auto), under stateLock
+void* serverPingContext;                    // context passed to serverPingFn, under stateLock
+enum ServerPingState { PING_IDLE, PING_MEASURING, PING_OK, PING_FAILED };
+ServerPingState serverPingState = PING_IDLE;
+int serverPingMs = -1;
+std::string serverPingTarget;               // "" for Auto, or selected region name
+unsigned int serverPingGen;                 // incremented on each request to discard stale replies
 int providerChoice, providerRecommended;
 char code[32];
 char playingTitle[128];
@@ -75,16 +82,12 @@ bool allLoaded;
 enum Tab { TAB_HOME, TAB_RECENT, TAB_CATALOG, TAB_ALL, TAB_SETTINGS, TABS };
 const char* const TAB_NAMES[TABS] = { "Home", "Recent", "Catalog", "All games", "Settings" };
 enum Focus { FOCUS_TABS, FOCUS_CONTENT, FOCUS_SEARCH, FOCUS_KEYBOARD, FOCUS_DETAIL, FOCUS_QUIT, FOCUS_CATEGORIES,
-	FOCUS_ROWS, FOCUS_UPDATE, FOCUS_CONNECT };
+	FOCUS_ROWS, FOCUS_UPDATE };
 int tab = TAB_RECENT;
 Focus focus = FOCUS_CONTENT;
 Focus quitFrom;                     // where the quit question came from
 int quitRow;                        // 0 stay, 1 quit
 int updateRow;                      // the update question: 0 not now, 1 update
-int connectRow;                     // Connect account: the store picked
-// The stores Connect account offers: the ones Amazon Luna links with a sign-in page
-const char* const CONNECT_STORES[] = { "STEAM", "EPIC", "UPLAY", "XBOX", "BATTLENET", "GOG", "GAIJIN" };
-const int CONNECT_COUNT = sizeof(CONNECT_STORES) / sizeof(CONNECT_STORES[0]);
 Game detailGame;                    // the game whose page is open
 bool detailExpanded;                // its whole description is showing
 // The store choice next to PLAY, for a game on several stores (detailGame.stores, owned ones first)
@@ -103,7 +106,7 @@ int detailConfirmRow;               // 0 cancel, 1 end it and play
 // Library and All games: a grid of the games matching the search
 const int COLUMNS = 5;
 const int TILE_PICTURE = 330;        // the tile pictures' width: about the tile's at 1080p
-const float TILE_W = 324, TILE_H = 182, TILE_GAP = 24, GRID_X = 96, GRID_Y = 236, GRID_ROW = TILE_H + 40;
+const float TILE_W = 324, TILE_H = 182, TILE_GAP = 27, GRID_X = 96, GRID_Y = 236, GRID_ROW = TILE_H + 40;
 std::string query[TABS];
 std::vector<int> matches[TABS];        // indexes into lists[i] that match query[i]
 const std::vector<Game>* matchedList[TABS];
@@ -122,13 +125,13 @@ int keyRow = 1, keyColumn;
 
 // Settings: categories, then the rows of the open one. The developer rows go away with GFN_DEVELOPER_OPTIONS 0.
 enum SettingsRowId { ROW_RESOLUTION, ROW_FPS, ROW_BITRATE, ROW_DEBLOCKING, ROW_THREADS, ROW_RECORD, ROW_BENCHMARK,
-	ROW_SCREENSHOTS, ROW_SIGN_OUT, ROW_UPDATE, ROW_UPDATE_CHECK, ROW_LOGGING, ROW_PROXY, ROW_SYNC, ROW_CONNECT,
+	ROW_SCREENSHOTS, ROW_SIGN_OUT, ROW_UPDATE, ROW_UPDATE_CHECK, ROW_LOGGING, ROW_PROXY, ROW_SYNC,
 	ROW_SERVER, ROW_PING };
 const SettingsRowId SETTINGS_ROW_IDS[] = { ROW_RESOLUTION, ROW_FPS, ROW_BITRATE, ROW_SERVER, ROW_PING, ROW_DEBLOCKING, ROW_THREADS,
 #if GFN_DEVELOPER_OPTIONS
 	ROW_RECORD, ROW_BENCHMARK, ROW_SCREENSHOTS,
 #endif
-	ROW_CONNECT, ROW_SYNC, ROW_UPDATE, ROW_UPDATE_CHECK, ROW_LOGGING, ROW_PROXY, ROW_SIGN_OUT };
+	ROW_SYNC, ROW_UPDATE, ROW_UPDATE_CHECK, ROW_LOGGING, ROW_PROXY, ROW_SIGN_OUT };
 const int SETTINGS_ROWS = sizeof(SETTINGS_ROW_IDS) / sizeof(SETTINGS_ROW_IDS[0]);
 const char* const CATEGORIES[3] = { "Stream", "Decoder", "Account" };
 int settingsCategory, settingsRow;
@@ -161,7 +164,7 @@ struct Anim {
 	}
 	void Jump(float v) { value = v; set = true; }
 };
-Anim sharpFade, tabX, tabW, gridScroll, ringX, ringY, ringAlpha, homeScroll[HOME_ROWS], homeY, contentFade, detailFade, detailScroll,
+Anim sharpFade, tabX, tabW, gridScroll, ringX, ringY, ringW, ringH, ringAlpha, homeScroll[HOME_ROWS], homeY, contentFade, detailFade, detailScroll,
 	quitFade, updateFade, keyboardSlide, categoryY, keyX, keyY, endFade;
 
 // Held buttons repeat after REPEAT_DELAY_MS, every REPEAT_MS. The triggers page through the game list.
@@ -221,30 +224,33 @@ ID3DXBuffer* Compile(const char* source, const char* profile) {
 
 // ---- Pieces shared by the screens ----
 
-// The logo's mark on a 128 unit grid: a short white bar, a green dot in a ring, and a long bar from green to teal
-	void Mark(float x, float y, float size, DWORD light = TEXT) {
-		float k = size / 128;
-		Circle(x + 64 * k, y + 64 * k, 60 * k, Alpha(ACCENT, 0.2f));
-		Ring(x + 64 * k, y + 64 * k, 58 * k, 2 * k, ACCENT);
-		float s = 35 * k, e = 93 * k;
-		Line(x + s, y + s, x + e, y + e, 10 * k, ACCENT, TEAL);
-		Line(x + e, y + s, x + s, y + e, 10 * k, TEAL, ACCENT);
-	}
+// The logo's mark on a 128 unit grid matching docs/images/icon-512.png:
+// a short light bar, a green dot inside a subtle ring, and a long green-to-teal bar.
+void Mark(float x, float y, float size, DWORD light = TEXT) {
+	float k = size / 128;
+	// Subtle ring + glowing dot (top right)
+	Ring(x + 92 * k, y + 36 * k, 24 * k, 5 * k, Alpha(BRAND_GREEN, 0.38f));
+	Circle(x + 92 * k, y + 36 * k, 13 * k, BRAND_GREEN);
+	// Short white diagonal bar (bottom left)
+	Line(x + 28 * k, y + 100 * k, x + 64 * k, y + 64 * k, 22 * k, light, light);
+	// Long green-to-teal diagonal bar (top left to bottom right)
+	Line(x + 28 * k, y + 28 * k, x + 100 * k, y + 100 * k, 22 * k, BRAND_GREEN, BRAND_TEAL);
+}
 
 // The mark with XLUNA beside it, height 52 (the top bar) or 96 (sign-in)
 void Logo(float x, float y, bool large) {
 	float h = large ? 96.0f : 52.0f;
 	Font bold = large ? LOGO_BOLD_LARGE : LOGO_BOLD, light = large ? LOGO_LIGHT_LARGE : LOGO_LIGHT;
 	Mark(x, y, h);
-	float tx = x + h * 1.22f, ty = y + h * 0.22f;
+	float tx = x + h * 1.22f, ty = y + (h - FontSize(bold) * 1.2f) * 0.5f;
 	float end = Text(tx, ty, bold, "X", TEXT, 1);
-	Text(end + FontSize(bold) * 0.06f, ty, light, "LUNA", ACCENT, 1);
+	Text(end + FontSize(bold) * 0.08f, ty, light, "LUNA", BRAND_GREEN, 1);
 }
 
 float LogoWidth(bool large) {
 	float h = large ? 96.0f : 52.0f;
 	Font bold = large ? LOGO_BOLD_LARGE : LOGO_BOLD, light = large ? LOGO_LIGHT_LARGE : LOGO_LIGHT;
-	return h * 1.22f + TextWidth(bold, "X", 1) + 1 + FontSize(bold) * 0.06f + TextWidth(light, "LUNA", 1);
+	return h * 1.22f + TextWidth(bold, "X", 1) + 1 + FontSize(bold) * 0.08f + TextWidth(light, "LUNA", 1);
 }
 
 // The dark background with a soft green light in a corner
@@ -369,8 +375,24 @@ void Spinner(float cx, float cy, float r) {
 }
 
 void Toggle(float x, float y, bool on) {
-	Rect(x, y, 64, 28, on ? ACCENT : LINE, 14);
-	Circle(x + (on ? 49.0f : 15.0f), y + 14, 11, on ? ON_ACCENT : MUTED);
+	float r = 15.0f;
+	Rect(x, y, 62, 30, on ? ACCENT : Alpha(SURFACE2, 0.95f), r);
+	Shape(Box(x, y, 62, 30, 0x00000000, r).Outline(1.5f, on ? Alpha(ACCENT, 0.9f) : LINE));
+	Circle(x + (on ? 47.0f : 15.0f), y + 15.0f, 11.0f, on ? ON_ACCENT : MUTED);
+}
+
+float DrawMetacriticBadge(float x, float y, int score, float height = 26.0f) {
+	if (score < 0)
+		return 0.0f;
+	char scoreBuf[24];
+	_snprintf(scoreBuf, sizeof(scoreBuf), "MC %d", score);
+	scoreBuf[sizeof(scoreBuf) - 1] = 0;
+	DWORD scColor = score >= 75 ? PING_GOOD : score >= 50 ? WARN : DANGER;
+	DWORD scBg = score >= 75 ? PING_GOOD_BG : score >= 50 ? PING_WARN_BG : DANGER_BG;
+	float sw = TextWidth(CHIP, scoreBuf) + 22.0f;
+	Shape(Box(x, y, sw, height, scBg, 6).Outline(1.5f, Alpha(scColor, 0.85f)));
+	TextMiddle(x, y + height * 0.5f, sw, CHIP, scoreBuf, scColor);
+	return sw;
 }
 
 // Text broken into lines that fit width
@@ -451,49 +473,32 @@ bool IsRunning(const Game& game) {
 }
 
 
-	void TileEx(const Game& game, float x, float y, float w, float h) {
-		if (y > 1080 || y + h < 0 || x > 1920 || x + w < 0) {
-			if (y < 1080 + 2 * GRID_ROW && y + h > -GRID_ROW && x < 1920 + 4 * w)
-				ImagesGet(CatalogImageUrl(game.art, TILE_PICTURE));
-			return;
-		}
-		TileArt(game, x, y, w, h, 10);
-		Shape(Box(x, y + h - 90 * (h / TILE_H), w, 90 * (h / TILE_H), 0, 10).Vertical(0x00000000, 0xD0000000));
-		Text(x + 18 * (w / TILE_W), y + h - 42 * (h / TILE_H), TILE, Fit(TILE, game.title, w - 36 * (w / TILE_W)).c_str(), TEXT);
-		std::string chip = StoreChip(game.store);
-		if (!chip.empty()) {
-			float cw = TextWidth(CHIP, chip.c_str()) + 24;
-			Rect(x + w - 14 - cw, y + 14, cw, 26, 0x8C000000, 13);
-			TextMiddle(x + w - 14 - cw, y + 27, cw, CHIP, chip.c_str(), TEXT);
-		}
-		if (IsRunning(game)) {
-			float cw = TextWidth(CHIP, "RUNNING") + 24;
-			Rect(x + 14, y + 14, cw, 26, ACCENT, 13);
-			TextMiddle(x + 14, y + 27, cw, CHIP, "RUNNING", ON_ACCENT);
-		}
-	}
-
-	void Tile(const Game& game, float x, float y) {
-	if (y > 1080 || y + TILE_H < 0 || x > 1920 || x + TILE_W < 0) {
-		// Close to the screen: fetch the picture now, so it's there when it scrolls in
-		if (y < 1080 + 2 * GRID_ROW && y + TILE_H > -GRID_ROW && x < 1920 + 4 * TILE_W)
+void TileEx(const Game& game, float x, float y, float w, float h) {
+	if (y > 1080 || y + h < 0 || x > 1920 || x + w < 0) {
+		if (y < 1080 + 2 * GRID_ROW && y + h > -GRID_ROW && x < 1920 + 4 * w)
 			ImagesGet(CatalogImageUrl(game.art, TILE_PICTURE));
 		return;
 	}
-	TileArt(game, x, y, TILE_W, TILE_H, 10);
-	Shape(Box(x, y + TILE_H - 90, TILE_W, 90, 0, 10).Vertical(0x00000000, 0xD0000000));
-	Text(x + 18, y + TILE_H - 42, TILE, Fit(TILE, game.title, TILE_W - 36).c_str(), TEXT);
+	float sx = w / TILE_W, sy = h / TILE_H;
+	TileArt(game, x, y, w, h, 10);
+	Shape(Box(x, y + h - 94 * sy, w, 94 * sy, 0, 10).Vertical(0x00000000, 0xD8000000));
+	Shape(Box(x, y, w, h, 0x00000000, 10).Outline(1.0f, Alpha(0xFFFFFFFF, 0.08f)));
+	Text(x + 18 * sx, y + h - 42 * sy, TILE, Fit(TILE, game.title, w - 36 * sx).c_str(), TEXT);
 	std::string chip = StoreChip(game.store);
 	if (!chip.empty()) {
-		float w = TextWidth(CHIP, chip.c_str()) + 24;
-		Rect(x + TILE_W - 14 - w, y + 14, w, 26, 0x8C000000, 13);
-		TextMiddle(x + TILE_W - 14 - w, y + 27, w, CHIP, chip.c_str(), TEXT);
+		float cw = TextWidth(CHIP, chip.c_str()) + 24;
+		Shape(Box(x + w - 14 - cw, y + 14, cw, 26, 0x9C080614, 13).Outline(1.0f, Alpha(0xFFFFFFFF, 0.14f)));
+		TextMiddle(x + w - 14 - cw, y + 27, cw, CHIP, chip.c_str(), TEXT);
 	}
 	if (IsRunning(game)) {
-		float w = TextWidth(CHIP, "RUNNING") + 24;
-		Rect(x + 14, y + 14, w, 26, ACCENT, 13);
-		TextMiddle(x + 14, y + 27, w, CHIP, "RUNNING", ON_ACCENT);
+		float cw = TextWidth(CHIP, "RUNNING") + 24;
+		Rect(x + 14, y + 14, cw, 26, ACCENT, 13);
+		TextMiddle(x + 14, y + 27, cw, CHIP, "RUNNING", ON_ACCENT);
 	}
+}
+
+void Tile(const Game& game, float x, float y) {
+	TileEx(game, x, y, TILE_W, TILE_H);
 }
 
 // The focus ring around the selected tile, sliding between tiles and fading when the focus is elsewhere. The glow goes
@@ -514,14 +519,16 @@ void Prefetch(const Game* game) {
 		ImagesGet(CatalogImageUrl(game->hero, SHARP_PICTURE), SHARP_URGENCY);
 }
 
-void FocusGlow(float x, float y, bool shown) {
+void FocusGlow(float x, float y, bool shown, float w = TILE_W, float h = TILE_H) {
 	ringX.To(x, 22);
 	ringY.To(y, 22);
+	ringW.To(w, 22);
+	ringH.To(h, 22);
 	ringAlpha.To(shown ? 1.0f : 0.0f, 14);
 	if (ringAlpha.value < 0.02f)
 		return;
 	SetOpacity(ringAlpha.value);
-	Shape(Box(ringX.value - 4, ringY.value - 4, TILE_W + 8, TILE_H + 8, Alpha(ACCENT, 0.5f), 14).Soft(30));
+	Shape(Box(ringX.value - 4, ringY.value - 4, ringW.value + 8, ringH.value + 8, Alpha(ACCENT, 0.5f), 14).Soft(30));
 	SetOpacity(1);
 }
 
@@ -529,7 +536,7 @@ void FocusRing() {
 	if (ringAlpha.value < 0.02f)
 		return;
 	SetOpacity(ringAlpha.value);
-	Shape(Box(ringX.value - 4, ringY.value - 4, TILE_W + 8, TILE_H + 8, 0x00000000, 14).Outline(4, ACCENT));
+	Shape(Box(ringX.value - 4, ringY.value - 4, ringW.value + 8, ringH.value + 8, 0x00000000, 14).Outline(4, ACCENT));
 	SetOpacity(1);
 }
 
@@ -683,10 +690,10 @@ void DrawGrid(int i) {
 	_snprintf(countText, sizeof(countText), "%u game%s", (unsigned)list.size(), list.size() == 1 ? "" : "s");
 	countText[sizeof(countText) - 1] = 0;
 	float end = Text(96, 138, H2, i == 0 ? "My library" : "All games", TEXT);
-	end = Text(end + 24, 146, BODY, countText, DIM);
+	end = Text(end + 22, 149, BODY, countText, DIM);
 	// An empty library usually means no stores are linked: games from All games then get refused
 	if (lists[0] && lists[0]->empty())
-		Text(end + 24, 146, BODY, Fit(BODY, EMPTY_LIBRARY_HINT, 1224 - 48 - end).c_str(), WARN);
+		Text(end + 24, 149, BODY, Fit(BODY, EMPTY_LIBRARY_HINT, 1224 - 48 - end).c_str(), WARN);
 	SearchField(i, 1224, 130, 600);
 }
 
@@ -752,19 +759,36 @@ const char* HomeTitle(int row) {
 }
 
 void DrawHome() {
-		// Netflix-style Dashboard: Featured Hero Banner at top, then Carousels with description below selected item
-		const float HERO_H = 320;
-		const float HOME_Y = 140 + HERO_H + 40;
-		const float ROW_H = 56 + TILE_H + 90;
+	// Netflix-style Dashboard: Featured Hero Banner at top, then Carousels with description below focused item
+	const float HERO_TOP = 126, HERO_H = 336;
+	const float HOME_Y = HERO_TOP + HERO_H + 34;
+	const float ROW_H = 56 + TILE_H + 106;
+	const float ZOOM = 1.08f;
 
-		const Game* heroGame = nullptr;
-		const Game* popular[HOME_MAX];
-		int popCount = HomeRow(1, popular);
-		if (popCount > 0) heroGame = popular[0];
-		else if (lists[0] && !lists[0]->empty()) heroGame = &(*lists[0])[0];
+	int shown = 0, selectedAt = 0;
+	const Game* games[HOME_MAX];
+	for (int row = 0; row < HOME_ROWS; row++)
+		if (HomeRow(row, games)) {
+			if (row == homeRow)
+				selectedAt = shown;
+			shown++;
+		}
+	int top = selectedAt - 1 < 0 ? 0 : selectedAt - 1;
+	if (top > shown - 3)
+		top = shown - 3 < 0 ? 0 : shown - 3;
+	homeY.To(top * ROW_H, 14);
 
-		if (heroGame) {
-			float hx = 96, hy = 130, hw = 1728, hh = HERO_H;
+	const Game* heroGame = nullptr;
+	const Game* popular[HOME_MAX];
+	int popCount = HomeRow(1, popular);
+	if (popCount > 0)
+		heroGame = popular[0];
+	else if (lists[0] && !lists[0]->empty())
+		heroGame = &(*lists[0])[0];
+
+	if (heroGame) {
+		float hx = 96, hy = HERO_TOP - homeY.value, hw = 1728, hh = HERO_H;
+		if (hy + hh > 0 && hy < 1080) {
 			D3DTexture* heroPic = ImagesGet(CatalogImageUrl(heroGame->hero, SHARP_PICTURE), SHARP_URGENCY);
 			if (heroPic) {
 				float u0, v0, u1, v1;
@@ -773,93 +797,117 @@ void DrawHome() {
 			} else {
 				DWORD a, b;
 				ArtColors(heroGame->title, a, b);
-				Shape(Box(hx, hy, hw, hh, 16).Diagonal(a, b));
+				Shape(Box(hx, hy, hw, hh, a, 16).Diagonal(a, b));
 			}
-			Shape(Box(hx, hy, hw, hh, 0, 16).Horizontal(Alpha(BG, 0.95f), Alpha(BG, 0.2f)));
+			// Dual gradient scrim for sharp legibility on any game artwork
+			Shape(Box(hx, hy, hw, hh, 0, 16).Horizontal(Alpha(BG, 0.96f), Alpha(BG, 0.14f)));
+			Shape(Box(hx, hy + hh * 0.45f, hw, hh * 0.55f, 0, 16).Vertical(0x00000000, Alpha(BG, 0.72f)));
+			Shape(Box(hx, hy, hw, hh, 0x00000000, 16).Outline(1.5f, Alpha(LINE, 0.8f)));
 
-			Text(hx + 48, hy + 36, CAPS, "FEATURED DASHBOARD THEME", ACCENT, 3);
-			Font big = TextWidth(HERO, heroGame->title.c_str()) <= 900 ? HERO : H1;
-			Text(hx + 48, hy + 76, big, Fit(big, heroGame->title, 900).c_str(), TEXT);
-			std::vector<std::string> descLines = WrapLines(LABEL, heroGame->description, 800);
+			bool heroRunning = IsRunning(*heroGame);
+			Text(hx + 48, hy + 30, CAPS, heroRunning ? "RUNNING IN THE CLOUD" : "FEATURED", ACCENT, 3);
+			Font big = TextWidth(HERO, heroGame->title.c_str()) <= 960 ? HERO : H1;
+			float titleY = hy + 58;
+			Text(hx + 48, titleY, big, Fit(big, heroGame->title, 960).c_str(), TEXT);
+
+			// Metadata strip: Store pill + Metacritic rating + Developer/Publisher
+			float metaY = titleY + FontSize(big) * 1.2f + 6;
+			float mx = hx + 48;
+			std::string chip = StoreChip(heroGame->store);
+			if (!chip.empty()) {
+				float cw = TextWidth(CHIP, chip.c_str()) + 24;
+				Shape(Box(mx, metaY, cw, 26, Alpha(SURFACE2, 0.92f), 13).Outline(1.0f, Alpha(LINE, 0.9f)));
+				TextMiddle(mx, metaY + 13, cw, CHIP, chip.c_str(), TEXT);
+				mx += cw + 12;
+			}
+			if (heroGame->metacritic >= 0) {
+				mx += DrawMetacriticBadge(mx, metaY, heroGame->metacritic, 26.0f) + 14;
+			}
+			std::string credit = !heroGame->developer.empty() ? heroGame->developer : heroGame->publisher;
+			if (!credit.empty() && mx < hx + 940) {
+				Text(mx, metaY + 2, BODY, Fit(BODY, credit, hx + 1000 - mx).c_str(), MUTED);
+			}
+
+			float descY = metaY + 38;
+			std::vector<std::string> descLines = WrapLines(BODY, heroGame->description, 820);
 			if (!descLines.empty())
-				Text(hx + 48, hy + 170, LABEL, Fit(LABEL, descLines[0], 800).c_str(), MUTED);
-			if (descLines.size() > 1)
-				Text(hx + 48, hy + 204, LABEL, Fit(LABEL, descLines[1], 800).c_str(), MUTED);
+				Text(hx + 48, descY, BODY, Fit(BODY, descLines[0], 820).c_str(), MUTED);
+			if (descLines.size() > 1 && descY + 28 < hy + hh - 74)
+				Text(hx + 48, descY + 26, BODY, Fit(BODY, descLines[1], 820).c_str(), MUTED);
 
-			Rect(hx + 48, hy + 246, 160, 50, ACCENT, 8);
-			TextMiddle(hx + 48, hy + 271, 160, LABEL_BOLD, "PLAY", ON_ACCENT);
+			float btnY = hy + hh - 68;
+			Shape(Box(hx + 44, btnY - 4, 176, 54, Alpha(ACCENT, 0.36f), 12).Soft(20));
+			Rect(hx + 48, btnY, 168, 46, ACCENT, 8);
+			TextMiddle(hx + 48, btnY + 23, 168, LABEL_BOLD, heroRunning ? "RESUME" : "PLAY", ON_ACCENT, 1);
 		}
-
-		int shown = 0, selectedAt = 0;
-		const Game* games[HOME_MAX];
-		for (int row = 0; row < HOME_ROWS; row++)
-			if (HomeRow(row, games)) {
-				if (row == homeRow)
-					selectedAt = shown;
-				shown++;
-			}
-		int top = selectedAt - 1 < 0 ? 0 : selectedAt - 1;
-		if (top > shown - 3)
-			top = shown - 3 < 0 ? 0 : shown - 3;
-		homeY.To(top * ROW_H, 14);
-
-		float y = HOME_Y - homeY.value;
-		const Game* focusedGame = nullptr;
-
-		for (int row = 0; row < HOME_ROWS; row++) {
-			int n = HomeRow(row, games);
-			if (!n) continue;
-			if (row == homeRow) {
-				int column = homeColumn[row] < n ? homeColumn[row] : n - 1;
-				if (focus == FOCUS_CONTENT) {
-					Prefetch(games[column]);
-					focusedGame = games[column];
-				}
-				int first = column - 3 < 0 ? 0 : column - 3;
-				homeScroll[row].To(first * (TILE_W + TILE_GAP), 14);
-				FocusGlow(GRID_X + column * (TILE_W + TILE_GAP) - homeScroll[row].value, y + 56, focus == FOCUS_CONTENT);
-			}
-			y += ROW_H;
-		}
-
-		y = HOME_Y - homeY.value;
-		for (int row = 0; row < HOME_ROWS; row++) {
-			int n = HomeRow(row, games);
-			if (!n) {
-				homeScroll[row].Jump(0);
-				continue;
-			}
-			if (y > -2 * ROW_H && y < 1080 + ROW_H) {
-				Text(96, y, H2, HomeTitle(row), TEXT);
-				int column = homeColumn[row] < n ? homeColumn[row] : n - 1;
-				int first = column - 3 < 0 ? 0 : column - 3;
-				if (row != homeRow)
-					homeScroll[row].To(first * (TILE_W + TILE_GAP), 14);
-
-				float scrollX = homeScroll[row].value;
-				for (int c = 0; c < n; c++) {
-					float tileX = GRID_X + c * (TILE_W + TILE_GAP) - scrollX;
-					float scale = (c == column) ? 1.35f : 1.0f;
-					float tileY = y + 56 + (TILE_H * (1 - scale)) / 2;
-					TileEx(*games[c], tileX, tileY, TILE_W * scale, TILE_H * scale);
-				}
-
-				if (row == homeRow && focusedGame && focus == FOCUS_CONTENT) {
-					float descY = y + 56 + TILE_H + 12;
-					Shape(Box(96, descY, 1728, 64, SURFACE2, 10).Outline(1, LINE));
-					Text(120, descY + 12, LABEL_BOLD, focusedGame->title.c_str(), TEXT);
-					std::string shortDesc = focusedGame->description.empty() ? "No description available." : focusedGame->description;
-					Text(120, descY + 36, SMALL, Fit(SMALL, shortDesc, 1600).c_str(), MUTED);
-				}
-			}
-			y += ROW_H;
-		}
-		if (!shown)
-			Text(96, 480, LABEL, "Your games show up here once your library loads.", MUTED);
-		FocusRing();
-		Rect(0, 0, 1920, 130, BG);
-		Shape(Box(0, 130, 1920, 20, BG).Vertical(BG, Alpha(BG, 0)));
 	}
+
+	float y = HOME_Y - homeY.value;
+	for (int row = 0; row < HOME_ROWS; row++) {
+		int n = HomeRow(row, games);
+		if (!n) {
+			homeScroll[row].Jump(0);
+			continue;
+		}
+		int column = homeColumn[row] < n ? homeColumn[row] : n - 1;
+		int first = column - 3 < 0 ? 0 : column - 3;
+		homeScroll[row].To(first * (TILE_W + TILE_GAP), 14);
+		float scrollX = homeScroll[row].value;
+		bool isFocusedRow = (row == homeRow && focus == FOCUS_CONTENT);
+
+		if (isFocusedRow) {
+			Prefetch(games[column]);
+			float zw = TILE_W * ZOOM, zh = TILE_H * ZOOM;
+			float zx = GRID_X + column * (TILE_W + TILE_GAP) - scrollX - (zw - TILE_W) * 0.5f;
+			float zy = y + 56 - (zh - TILE_H) * 0.5f;
+			FocusGlow(zx, zy, true, zw, zh);
+		} else if (row == homeRow) {
+			FocusGlow(GRID_X + column * (TILE_W + TILE_GAP) - scrollX, y + 56, false);
+		}
+
+		if (y > -2 * ROW_H && y < 1080 + ROW_H) {
+			Text(96, y, H2, HomeTitle(row), isFocusedRow ? TEXT : Alpha(TEXT, 0.88f));
+			// Draw non-focused tiles first so the zoomed focused tile sits cleanly on top
+			for (int c = 0; c < n; c++) {
+				if (isFocusedRow && c == column)
+					continue;
+				float tileX = GRID_X + c * (TILE_W + TILE_GAP) - scrollX;
+				TileEx(*games[c], tileX, y + 56, TILE_W, TILE_H);
+			}
+			if (isFocusedRow) {
+				const Game* focusedGame = games[column];
+				float zw = TILE_W * ZOOM, zh = TILE_H * ZOOM;
+				float zx = GRID_X + column * (TILE_W + TILE_GAP) - scrollX - (zw - TILE_W) * 0.5f;
+				float zy = y + 56 - (zh - TILE_H) * 0.5f;
+				TileEx(*focusedGame, zx, zy, zw, zh);
+				FocusRing();
+
+				float descY = y + 56 + TILE_H + 18;
+				Shape(Box(96, descY, 1728, 68, Alpha(SURFACE, 0.94f), 12).Outline(1.2f, Alpha(LINE, 0.85f)));
+				float dx = Text(122, descY + 12, LABEL_BOLD, Fit(LABEL_BOLD, focusedGame->title, 900).c_str(), TEXT);
+				std::string chip = StoreChip(focusedGame->store);
+				if (!chip.empty()) {
+					float cw = TextWidth(CHIP, chip.c_str()) + 20;
+					dx += 14;
+					Shape(Box(dx, descY + 14, cw, 22, SURFACE2, 11).Outline(1.0f, LINE));
+					TextMiddle(dx, descY + 25, cw, CHIP, chip.c_str(), MUTED);
+					dx += cw;
+				}
+				if (focusedGame->metacritic >= 0) {
+					dx += 10;
+					DrawMetacriticBadge(dx, descY + 14, focusedGame->metacritic, 22.0f);
+				}
+				std::string shortDesc = focusedGame->description.empty() ? "No description available." : focusedGame->description;
+				Text(122, descY + 40, SMALL, Fit(SMALL, shortDesc, 1670).c_str(), MUTED);
+			}
+		}
+		y += ROW_H;
+	}
+	if (!shown)
+		Text(96, 480, LABEL, "Your games show up here once your library loads.", MUTED);
+	Rect(0, 0, 1920, 114, BG);
+	Shape(Box(0, 114, 1920, 26, BG).Vertical(BG, Alpha(BG, 0)));
+}
 
 // ---- A game's page ----
 
@@ -965,20 +1013,25 @@ void DrawDetail() {
 	}
 	Shape(Box(0, 0, 1400, 1080, BG).Horizontal(Alpha(BG, 0.96f), Alpha(BG, 0)));
 	Shape(Box(0, 480, 1920, 600, BG).Vertical(Alpha(BG, 0), BG));
+	Shape(Box(0, 0, 1920, 180, BG).Vertical(Alpha(BG, 0.62f), 0x00000000));
 
 	// Three lines of the description; pressing down slides the page up and shows all of it
+	Font big = TextWidth(HERO, game.title.c_str()) <= 1300 ? HERO : H1;
+	float metaOffset = 34 + FontSize(big) * 1.2f + 12;
+	float btnOffset = metaOffset + 56;
+	float bodyOffset = btnOffset + 150;
+
 	std::vector<std::string> lines = WrapLines(LABEL, game.description, 1100);
 	size_t shown = detailExpanded ? lines.size() : (lines.size() < 3 ? lines.size() : 3);
 	float base = 250 + (1 - fade) * 40;
-	float bodyTop = base + 470;    // well below the PLAY button
+	float bodyTop = base + bodyOffset;
 	float fullBottom = bodyTop + lines.size() * 34.0f;
 	detailScroll.To(detailExpanded && fullBottom > 980 ? fullBottom - 980 : 0, 12);
 	float y = base - detailScroll.value;
 	bool resumes = !runningAppId.empty() && game.appId == runningAppId;
 	Text(96, y, CAPS, resumes ? "RUNNING IN THE CLOUD" : game.lastPlayed.empty() ? "READY TO PLAY" : "RECENTLY PLAYED",
 		ACCENT, 3);
-	Font big = TextWidth(HERO, game.title.c_str()) <= 1300 ? HERO : H1;
-	Text(96, y + 30, big, Fit(big, game.title, 1300).c_str(), TEXT);
+	Text(96, y + 32, big, Fit(big, game.title, 1300).c_str(), TEXT);
 	bool choice = game.stores.size() > 1;
 	std::string store = StoreName(game.store);
 	if (choice) {
@@ -989,10 +1042,21 @@ void DrawDetail() {
 		store = owned ? "In your library on " : "Not in your library";
 		for (size_t s = 0; s < owned; s++)
 			store += (s ? (s + 1 == owned ? " and " : ", ") : "") + StoreName(game.stores[s].store);
-		store = Fit(LABEL, store, 1300);
 	}
-	Text(100, y + 142, LABEL, store.empty() ? "Ready to play" : store.c_str(), MUTED);
-	float by = y + 200;
+	std::string credit = !game.developer.empty() ? game.developer : game.publisher;
+	std::string storeShown = Fit(LABEL, store.empty() ? "Ready to play" : store,
+		(game.metacritic >= 0 || !credit.empty()) ? 960.0f : 1300.0f);
+	float metaY = y + metaOffset;
+	float badgeX = Text(100, metaY, LABEL, storeShown.c_str(), MUTED) + 18;
+	// Metadata badges: Metacritic rating & developer/publisher
+	if (game.metacritic >= 0) {
+		badgeX += DrawMetacriticBadge(badgeX, metaY + 1, game.metacritic, 26.0f) + 14;
+	}
+	if (!credit.empty() && badgeX < 1200) {
+		badgeX = Text(badgeX, metaY + 2, BODY, "\xC2\xB7", DIM) + 12;
+		Text(badgeX, metaY + 2, BODY, Fit(BODY, credit, 1300 - badgeX).c_str(), MUTED);
+	}
+	float by = y + btnOffset;
 	Shape(Box(92, by - 4, 228, 72, Alpha(ACCENT, 0.45f), 12).Soft(26));
 	Rect(96, by, 220, 64, ACCENT, 8);
 	TextMiddle(96, by + 32, 220, BUTTON, resumes ? "RESUME" : "PLAY", ON_ACCENT, 2);
@@ -1000,7 +1064,7 @@ void DrawDetail() {
 	if (!resumes && haveRunningGame && !detailListOpen) {
 		std::string note = Fit(SMALL, "Playing this ends " + runningGame.title + ", which is still running in the cloud.",
 			1100);
-		Text(100, by + 86, SMALL, note.c_str(), MUTED);
+		Text(100, by + 84, SMALL, note.c_str(), MUTED);
 	}
 	float ty = bodyTop - detailScroll.value;
 	for (size_t i = 0; i < shown; i++) {
@@ -1057,10 +1121,226 @@ std::string ServerChoice() {
 	return listed ? settings.server : std::string();
 }
 
+struct ServerPingSnapshot {
+	ServerPingState state;
+	int ms;
+	std::string target;
+	bool hasCallback;
+	std::vector<ServerRegionInfo> regions;
+};
+
+struct ServerPingRequest {
+	ServerPingCallback fn;
+	void* context;
+	std::string region;
+	unsigned int gen;
+};
+
+int CachedRegionLatencyLocked(const std::string& regionName) {
+	if (regionName.empty()) {
+		int best = -1;
+		for (size_t i = 0; i < serverRegions.size(); i++) {
+			if (serverRegions[i].latencyMs >= 0 && (best < 0 || serverRegions[i].latencyMs < best))
+				best = serverRegions[i].latencyMs;
+		}
+		return best;
+	}
+	for (size_t i = 0; i < serverRegions.size(); i++) {
+		if (serverRegions[i].name == regionName)
+			return serverRegions[i].latencyMs;
+	}
+	return -1;
+}
+
+ServerPingSnapshot GetServerPingSnapshot() {
+	ServerPingSnapshot snap;
+	EnterCriticalSection(&stateLock);
+	snap.state = serverPingState;
+	snap.ms = serverPingMs;
+	snap.target = serverPingTarget;
+	snap.hasCallback = serverPingFn != nullptr;
+	snap.regions = serverRegions;
+	LeaveCriticalSection(&stateLock);
+	return snap;
+}
+
+void SyncServerPingCache(const std::string& regionName) {
+	EnterCriticalSection(&stateLock);
+	if (serverPingState == PING_MEASURING && serverPingTarget == regionName) {
+		LeaveCriticalSection(&stateLock);
+		return;
+	}
+	if (serverPingTarget != regionName || serverPingState == PING_IDLE) {
+		serverPingTarget = regionName;
+		int cached = CachedRegionLatencyLocked(regionName);
+		if (cached >= 0) {
+			serverPingMs = cached;
+			serverPingState = PING_OK;
+		} else {
+			serverPingMs = -1;
+			serverPingState = PING_IDLE;
+		}
+	}
+	LeaveCriticalSection(&stateLock);
+}
+
+DWORD WINAPI ServerPingThread(LPVOID param) {
+	ServerPingRequest* req = (ServerPingRequest*)param;
+	int ms = req->fn ? req->fn(req->context, req->region) : -1;
+	EnterCriticalSection(&stateLock);
+	if (!req->region.empty()) {
+		for (size_t i = 0; i < serverRegions.size(); i++) {
+			if (serverRegions[i].name == req->region) {
+				serverRegions[i].latencyMs = ms;
+				break;
+			}
+		}
+	}
+	if (req->gen == serverPingGen) {
+		serverPingMs = ms;
+		serverPingState = (ms >= 0) ? PING_OK : PING_FAILED;
+	}
+	LeaveCriticalSection(&stateLock);
+	delete req;
+	return 0;
+}
+
+void RequestServerPing(const std::string& regionName) {
+	ServerPingRequest* req = nullptr;
+	EnterCriticalSection(&stateLock);
+	if (!serverPingFn) {
+		serverPingGen++;
+		serverPingTarget = regionName;
+		int cached = CachedRegionLatencyLocked(regionName);
+		if (cached >= 0) {
+			serverPingMs = cached;
+			serverPingState = PING_OK;
+		} else {
+			serverPingMs = -1;
+			serverPingState = PING_IDLE;
+		}
+		LeaveCriticalSection(&stateLock);
+		return;
+	}
+	serverPingGen++;
+	serverPingTarget = regionName;
+	serverPingState = PING_MEASURING;
+	req = new ServerPingRequest();
+	req->fn = serverPingFn;
+	req->context = serverPingContext;
+	req->region = regionName;
+	req->gen = serverPingGen;
+	LeaveCriticalSection(&stateLock);
+
+	HANDLE thread = CreateThread(nullptr, 128 * 1024, ServerPingThread, req, CREATE_SUSPENDED, nullptr);
+	if (thread) {
+		XSetThreadProcessor(thread, 2);
+		ResumeThread(thread);
+		CloseHandle(thread);
+	} else {
+		EnterCriticalSection(&stateLock);
+		if (req->gen == serverPingGen) {
+			serverPingMs = -1;
+			serverPingState = PING_FAILED;
+		}
+		LeaveCriticalSection(&stateLock);
+		delete req;
+	}
+}
+
+void MaybeTriggerInitialServerPing() {
+	std::string choice = ServerChoice();
+	bool trigger = false;
+	EnterCriticalSection(&stateLock);
+	if (serverPingFn && (serverPingState == PING_IDLE || serverPingTarget != choice))
+		trigger = true;
+	LeaveCriticalSection(&stateLock);
+	if (trigger)
+		RequestServerPing(choice);
+}
+
+DWORD PingColor(int ms) {
+	if (ms < 0) return DANGER;
+	if (ms < 40) return PING_GOOD;
+	if (ms <= 85) return WARN;
+	return DANGER;
+}
+
+DWORD PingBgColor(int ms) {
+	if (ms < 0) return DANGER_BG;
+	if (ms < 40) return PING_GOOD_BG;
+	if (ms <= 85) return PING_WARN_BG;
+	return DANGER_BG;
+}
+
+const char* PingQualityLabel(ServerPingState state, int ms) {
+	if (state == PING_MEASURING) return "Measuring...";
+	if (state == PING_FAILED) return "Unreachable";
+	if (state == PING_IDLE || ms < 0) return "Not tested";
+	if (ms < 40) return "Excellent";
+	if (ms <= 85) return "Good";
+	return "High latency";
+}
+
+float PingBarFraction(int ms) {
+	if (ms < 0) return 0.0f;
+	float f = ms / 150.0f;
+	if (f < 0.06f) f = 0.06f;
+	if (f > 1.0f) f = 1.0f;
+	return f;
+}
+
+std::string FormatPingValue(const ServerPingSnapshot& snap) {
+	if (snap.state == PING_MEASURING) return "Pinging...";
+	if (snap.state == PING_FAILED) return "Unreachable";
+	if (snap.state == PING_OK && snap.ms >= 0) {
+		char buf[32];
+		_snprintf(buf, sizeof(buf), "%d ms", snap.ms);
+		buf[sizeof(buf) - 1] = 0;
+		return buf;
+	}
+	return "-- ms";
+}
+
+bool CompareRegionLatency(const ServerRegionInfo& a, const ServerRegionInfo& b) {
+	bool aOk = a.latencyMs >= 0;
+	bool bOk = b.latencyMs >= 0;
+	if (aOk != bOk) return aOk;
+	if (aOk && a.latencyMs != b.latencyMs) return a.latencyMs < b.latencyMs;
+	return a.name < b.name;
+}
+
+void DrawModeBadge(float x, float y, bool isAuto) {
+	const char* label = isAuto ? "AUTO" : "MANUAL";
+	DWORD color = isAuto ? AUTO_BADGE : ACCENT;
+	DWORD bg = isAuto ? AUTO_BADGE_BG : ACCENT_BG;
+	float bw = TextWidth(CHIP, label, 1.0f) + 22.0f;
+	Rect(x, y, bw, 26, bg, 13);
+	Shape(Box(x, y, bw, 26, 0x00000000, 13).Outline(1.5f, Alpha(color, 0.75f)));
+	TextMiddle(x, y + 13, bw, CHIP, label, color, 1.0f);
+}
+
+void DrawLatencyBar(float x, float y, float w, float h, ServerPingState state, int ms, DWORD trackColor) {
+	float r = h * 0.5f;
+	Rect(x, y, w, h, trackColor, r);
+	Shape(Box(x, y, w, h, 0x00000000, r).Outline(1.0f, LINE));
+	if (state == PING_MEASURING) {
+		float segW = w * 0.34f;
+		float phase = (Ms() % 1400) / 1400.0f;
+		float t = 0.5f + 0.5f * sinf(phase * 6.2831853f);
+		Rect(x + t * (w - segW), y, segW, h, Alpha(ACCENT, 0.85f), r);
+	} else if (state == PING_OK && ms >= 0) {
+		float fillW = w * PingBarFraction(ms);
+		Rect(x, y, fillW, h, PingColor(ms), r);
+	} else if (state == PING_FAILED) {
+		Rect(x, y, w, h, Alpha(DANGER, 0.22f), r);
+	}
+}
+
 const char* RowName(SettingsRowId row) {
 	static const char* const names[] = { "Resolution", "Frame rate", "Max bitrate", "Deblocking", "Decoder threads",
 		"Record next game", "Decoder benchmark", "Screenshot button", "Sign out", "Update XLuna", "Check for updates", "Detailed logging",
-		"API proxy", "Sync library", "Connect account", "Server", "Ping" };
+		"API proxy", "Sync library", "Server", "Ping" };
 	// One name per SettingsRowId, in its order
 	static_assert(sizeof(names) / sizeof(names[0]) == ROW_PING + 1, "a settings row has no name");
 	return names[row];
@@ -1085,9 +1365,8 @@ std::string RowValue(SettingsRowId row) {
 	case ROW_LOGGING: return settings.detailedLog ? "On" : "Off";
 	case ROW_PROXY: return settings.useProxy ? "On" : "Off";
 	case ROW_SYNC: return "Sync";
-	case ROW_CONNECT: return "Open";
 	case ROW_SERVER: return ServerChoice().empty() ? "Auto" : ServerChoice();
-		case ROW_PING: _snprintf(text, sizeof(text), "%d ms", 15); break;
+	case ROW_PING: return FormatPingValue(GetServerPingSnapshot());
 	case ROW_UPDATE: {
 		if (!settings.checkUpdates)
 			return "Checks are off";
@@ -1129,12 +1408,15 @@ const char* RowNote(SettingsRowId row) {
 		bool none = servers.empty();
 		LeaveCriticalSection(&stateLock);
 		if (!ServerChoice().empty())
-			return "Games start on this server region. One far away adds lag, but can have a shorter queue. Your games "
-				"and library stay the same.";
+			return "Pinned to this region for future sessions and pinged live. Choose Auto to reset.";
 		if (none)
-			return "Amazon Luna picks the server nearest you. Your login's provider lists no other regions to choose.";
-		return "Amazon Luna picks the server nearest you. Choose a region to play on its servers instead.";
+			return "Auto leaves Luna's default region active. No additional regions were listed.";
+		return "Auto leaves Luna's default region active. Pick a region to pin sessions and ping it live.";
 	}
+	case ROW_PING:
+		if (!ServerChoice().empty())
+			return "Measures live round-trip time to the selected region so you can compare before playing.";
+		return "Measures live round-trip time to the fastest region. Auto leaves Luna's default active.";
 	case ROW_DEBLOCKING:
 		return settings.deblocking == DEBLOCK_AUTO ? "Smooths the edges between blocks, and skips it while "
 				"the console falls behind, so busy scenes stutter less."
@@ -1169,16 +1451,6 @@ const char* RowNote(SettingsRowId row) {
 				"proxy " : "the proxy ") + proxy.host + ". Sign-in and the stream itself connect directly.";
 		return note.c_str();
 	}
-	case ROW_CONNECT: {
-		static std::string note;
-		EnterCriticalSection(&stateLock);
-		note = connectNote;
-		LeaveCriticalSection(&stateLock);
-		if (note.empty())
-			return "Link Steam, Epic Games, Ubisoft, Xbox, Battle.net, GOG or Gaijin to Amazon Luna by signing in on "
-				"your phone, so their games show up and start.";
-		return note.c_str();
-	}
 	case ROW_SYNC: {
 		static std::string note;
 		EnterCriticalSection(&stateLock);
@@ -1209,6 +1481,8 @@ const char* RowTip(SettingsRowId row) {
 		return "Tip: 960 \xC3\x97 544 plays smoothest on Xbox 360";
 	if (row == ROW_THREADS)
 		return "Tip: 4 threads decode fastest";
+	if (row == ROW_SERVER || row == ROW_PING)
+		return "Press A to re-ping now";
 	return nullptr;
 }
 
@@ -1221,29 +1495,110 @@ const char* CategoryNote(int category) {
 	return notes[category];
 }
 
+int CategoryRowCount(int category) {
+	int count = 0;
+	for (int i = 0; i < SETTINGS_ROWS; i++)
+		if (CategoryOf(SETTINGS_ROW_IDS[i]) == category)
+			count++;
+	return count;
+}
+
+void DrawSettingsTip(float px, float pw, float y, const char* text, DWORD color = ACCENT, DWORD bg = ACCENT_BG) {
+	float tw = pw - 72.0f;
+	Shape(Box(px + 36, y, tw, 52, bg, 10).Outline(1.2f, Alpha(color, 0.45f)));
+	Rect(px + 44, y + 14, 3.5f, 24, color, 2);
+	Text(px + 60, y + 14, BODY, Fit(BODY, text, tw - 36).c_str(), color);
+}
+
 void SettingsRow(SettingsRowId row, float y, bool on) {
-	const float x = 456, w = 800;
-	Rect(x, y, w, 64, SURFACE, 10);
-	if (on)
-		Shape(Box(x, y, w, 64, 0x00000000, 10).Outline(2, ACCENT));
-	Text(x + 24, y + 17, LABEL, RowName(row), row == ROW_SIGN_OUT ? DANGER : TEXT);
+	const float x = 448, w = 816, h = 68;
+	bool isDanger = (row == ROW_SIGN_OUT);
+	DWORD accentColor = isDanger ? DANGER : ACCENT;
+	if (on) {
+		Shape(Box(x, y + 6, w, h, Alpha(isDanger ? DANGER : 0xFF000000, isDanger ? 0.20f : 0.48f), 12).Soft(20));
+		Shape(Box(x, y, w, h, 0, 12)
+			.Horizontal(isDanger ? Alpha(DANGER_BG, 0.96f) : 0xFF281B4C, isDanger ? 0xFF261220 : 0xFF1C1439)
+			.Outline(2.0f, accentColor));
+		Shape(Box(x + 8, y + 18, 4, h - 36, 0, 2).Vertical(accentColor, isDanger ? Alpha(DANGER, 0.55f) : TEAL));
+	} else {
+		Shape(Box(x, y, w, h, 0, 12).Vertical(0xFF1A1335, SURFACE).Outline(1.2f, Alpha(LINE, 0.78f)));
+	}
+
+	Text(x + (on ? 28.0f : 24.0f), y + 20, on ? LABEL_BOLD : LABEL, RowName(row), isDanger ? DANGER : (on ? TEXT : Alpha(TEXT, 0.92f)));
 	std::string value = RowValue(row);
+
 	if (row == ROW_RECORD || row == ROW_SCREENSHOTS || row == ROW_UPDATE_CHECK || row == ROW_LOGGING ||
 		row == ROW_PROXY) {
-		Toggle(x + w - 88, y + 18, row == ROW_RECORD ? settings.record : row == ROW_SCREENSHOTS ? settings.screenshots :
+		Toggle(x + w - 84, y + 19, row == ROW_RECORD ? settings.record : row == ROW_SCREENSHOTS ? settings.screenshots :
 			row == ROW_LOGGING ? settings.detailedLog : row == ROW_PROXY ? settings.useProxy : settings.checkUpdates);
 	} else if (row == ROW_UPDATE) {
 		bool ready = settings.checkUpdates && UpdateInstallable();
-		TextRight(x + w - 24, y + 17, ready ? LABEL_BOLD : LABEL, value.c_str(), ready ? ACCENT : MUTED);
-	} else if (row == ROW_BENCHMARK || row == ROW_SYNC || row == ROW_CONNECT) {
-		Shape(Box(x + w - 124, y + 14, 100, 36, 0x00000000, 8).Outline(2, ACCENT));
-		TextMiddle(x + w - 124, y + 32, 100, LABEL_BOLD, row == ROW_SYNC ? "Sync" : row == ROW_CONNECT ? "Open" : "Run",
-			ACCENT);
+		float pw = TextWidth(ready ? LABEL_BOLD : BODY, value.c_str()) + 34.0f;
+		if (pw < 130.0f) pw = 130.0f;
+		float px = x + w - 20 - pw;
+		Shape(Box(px, y + 15, pw, 38, ready ? ACCENT_BG : Alpha(SURFACE2, 0.7f), 10)
+			.Outline(ready ? 1.8f : 1.0f, ready ? ACCENT : Alpha(LINE, 0.75f)));
+		TextMiddle(px, y + 34, pw, ready ? LABEL_BOLD : BODY, value.c_str(), ready ? ACCENT : MUTED);
+	} else if (row == ROW_BENCHMARK || row == ROW_SYNC) {
+		const char* btn = row == ROW_SYNC ? "Sync" : "Run";
+		Shape(Box(x + w - 128, y + 15, 108, 38, on ? ACCENT_BG : Alpha(SURFACE2, 0.75f), 10)
+			.Outline(on ? 2.0f : 1.5f, on ? ACCENT : Alpha(ACCENT, 0.65f)));
+		TextMiddle(x + w - 128, y + 34, 108, LABEL_BOLD, btn, on ? TEXT : ACCENT);
 	} else if (row == ROW_SIGN_OUT) {
-		TextRight(x + w - 24, y + 17, LABEL, "Press A", on ? TEXT : MUTED);
+		Shape(Box(x + w - 144, y + 15, 124, 38, on ? Alpha(DANGER, 0.24f) : DANGER_BG, 10)
+			.Outline(on ? 2.0f : 1.2f, on ? DANGER : Alpha(DANGER, 0.55f)));
+		TextMiddle(x + w - 144, y + 34, 124, LABEL_BOLD, on ? "Press A" : "Sign out", DANGER);
+	} else if (row == ROW_SERVER) {
+		std::string choice = ServerChoice();
+		bool isAuto = choice.empty();
+		float labelEnd = x + (on ? 28.0f : 24.0f) + TextWidth(on ? LABEL_BOLD : LABEL, RowName(row));
+		DrawModeBadge(labelEnd + 14, y + 21, isAuto);
+		std::string display = Fit(LABEL_BOLD, isAuto ? std::string("Auto") : choice, 260);
+		float pw = TextWidth(LABEL_BOLD, display.c_str()) + 76.0f;
+		if (pw < 176.0f) pw = 176.0f;
+		float px = x + w - 20 - pw;
+		Shape(Box(px, y + 14, pw, 40, on ? Alpha(ACCENT, 0.16f) : SURFACE2, 10)
+			.Outline(on ? 2.0f : 1.2f, on ? ACCENT : LINE));
+		TextMiddle(px + 6, y + 34, 22, LABEL_BOLD, "\xE2\x80\xB9", on ? ACCENT : DIM);
+		TextMiddle(px + pw - 28, y + 34, 22, LABEL_BOLD, "\xE2\x80\xBA", on ? ACCENT : DIM);
+		TextMiddle(px + 28, y + 34, pw - 56, LABEL_BOLD, display.c_str(), on ? TEXT : MUTED);
+	} else if (row == ROW_PING) {
+		ServerPingSnapshot snap = GetServerPingSnapshot();
+		std::string readout = FormatPingValue(snap);
+		DWORD statusColor = snap.state == PING_MEASURING ? ACCENT
+			: snap.state == PING_OK ? PingColor(snap.ms)
+			: snap.state == PING_FAILED ? DANGER
+			: DIM;
+		float barW = 220.0f, barH = 10.0f;
+		float barX = x + w - 184.0f - barW;
+		float barY = y + 29.0f;
+		float dotCx = barX - 24.0f;
+		float dotCy = y + 34.0f;
+		if (snap.state == PING_MEASURING) {
+			float pulse = 0.5f + 0.5f * sinf((Ms() % 1000) / 1000.0f * 6.2831853f);
+			Circle(dotCx, dotCy, 6.0f + 4.5f * pulse, Alpha(ACCENT, 0.12f + 0.30f * (1.0f - pulse)));
+			Circle(dotCx, dotCy, 5.5f, ACCENT);
+		} else if (snap.state == PING_OK) {
+			Circle(dotCx, dotCy, 9.0f, Alpha(statusColor, 0.20f));
+			Circle(dotCx, dotCy, 5.5f, statusColor);
+		} else {
+			Circle(dotCx, dotCy, 5.5f, statusColor);
+		}
+		DrawLatencyBar(barX, barY, barW, barH, snap.state, snap.ms, SURFACE2);
+		TextRight(x + w - 24, y + 20, LABEL_BOLD, readout.c_str(), statusColor);
 	} else {
-		std::string text = on ? "\xE2\x80\xB9   " + value + "   \xE2\x80\xBA" : value;
-		TextRight(x + w - 24, y + 17, LABEL_BOLD, text.c_str(), on ? ACCENT : MUTED);
+		float pw = TextWidth(LABEL_BOLD, value.c_str()) + (on ? 72.0f : 36.0f);
+		if (pw < 138.0f) pw = 138.0f;
+		float px = x + w - 20 - pw;
+		Shape(Box(px, y + 14, pw, 40, on ? Alpha(ACCENT, 0.16f) : Alpha(SURFACE2, 0.85f), 10)
+			.Outline(on ? 2.0f : 1.2f, on ? ACCENT : Alpha(LINE, 0.85f)));
+		if (on) {
+			TextMiddle(px + 6, y + 34, 22, LABEL_BOLD, "\xE2\x80\xB9", ACCENT);
+			TextMiddle(px + pw - 28, y + 34, 22, LABEL_BOLD, "\xE2\x80\xBA", ACCENT);
+			TextMiddle(px + 28, y + 34, pw - 56, LABEL_BOLD, value.c_str(), TEXT);
+		} else {
+			TextMiddle(px, y + 34, pw, LABEL_BOLD, value.c_str(), MUTED);
+		}
 	}
 }
 
@@ -1251,25 +1606,61 @@ void VersionInfo();
 
 void DrawSettings() {
 	bool inRows = focus == FOCUS_ROWS;
-	Text(96, 140, H1, "Settings", TEXT);
-	Text(98, 216, LABEL, inRows ? "Changes apply to the next game you start" : "Choose a category, then press A",
-		MUTED);
-	// Categories, the highlight sliding between them
-	categoryY.To(320 + settingsCategory * 72.0f, 20);
 	bool categoriesFocused = focus == FOCUS_CATEGORIES;
-	Shape(Box(96, categoryY.value, 300, 56, SURFACE2, 10).Outline(categoriesFocused ? 2.0f : 0.0f, ACCENT));
-	Rect(96, categoryY.value + 12, 4, 32, ACCENT, 2);
+
+	// Header
+	Text(96, 132, H1, "Settings", TEXT);
+	Text(98, 204, LABEL, inRows ? "Changes apply to the next game you start" : "Choose a category, then press A",
+		MUTED);
+	Rect(96, 252, 1728, 1.5f, Alpha(LINE, 0.65f));
+
+	// Left navigation sidebar card
+	const float sx = 96, sy = 282, sw = 320, sh = 322;
+	Shape(Box(sx, sy + 10, sw, sh, 0x70000000, 16).Soft(32));
+	Shape(Box(sx, sy, sw, sh, 0, 16).Vertical(0xFF1A1336, 0xFF100B24).Outline(1.5f, Alpha(LINE, 0.88f)));
+	Text(sx + 26, sy + 22, CAPS, "CATEGORIES", DIM, 2);
+
+	static const char* const catSubs[3] = {
+		"Video, rate & region",
+		"Speed & picture quality",
+		"Sync, updates & proxy",
+	};
+	const float catStartY = sy + 60, catStep = 82, catH = 68;
+	categoryY.To(catStartY + settingsCategory * catStep, 20);
+	if (categoriesFocused)
+		Shape(Box(sx + 14, categoryY.value + 4, sw - 28, catH, Alpha(ACCENT, 0.14f), 12).Soft(18));
+	Shape(Box(sx + 14, categoryY.value, sw - 28, catH, 0, 12)
+		.Horizontal(categoriesFocused ? 0xFF2B1C52 : Alpha(SURFACE2, 0.72f), categoriesFocused ? 0xFF1D153B : Alpha(SURFACE, 0.62f))
+		.Outline(categoriesFocused ? 2.0f : 1.2f, categoriesFocused ? ACCENT : Alpha(ACCENT, 0.48f)));
+	Shape(Box(sx + 20, categoryY.value + 15, 4, catH - 30, 0, 2).Vertical(ACCENT, TEAL));
+
 	for (int i = 0; i < 3; i++) {
 		bool on = i == settingsCategory;
-		Text(124, 320 + i * 72.0f + 13, on ? LABEL_BOLD : LABEL, CATEGORIES[i], on ? TEXT : MUTED);
+		float cy = catStartY + i * catStep;
+		Text(sx + 38, cy + 12, on ? LABEL_BOLD : LABEL, CATEGORIES[i], on ? TEXT : MUTED);
+		Text(sx + 38, cy + 41, SMALL, catSubs[i], on ? MUTED : DIM);
+		char cnt[16];
+		_snprintf(cnt, sizeof(cnt), "%d", CategoryRowCount(i));
+		cnt[sizeof(cnt) - 1] = 0;
+		float cw = TextWidth(CHIP, cnt) + 18;
+		float cx = sx + sw - 28 - cw;
+		Shape(Box(cx, cy + 22, cw, 24, on ? Alpha(ACCENT, 0.22f) : Alpha(SURFACE2, 0.7f), 12)
+			.Outline(1.0f, on ? Alpha(ACCENT, 0.6f) : Alpha(LINE, 0.65f)));
+		TextMiddle(cx, cy + 34, cw, CHIP, cnt, on ? ACCENT : DIM);
 	}
 
-	// The category's rows; the developer ones in a box of their own. Dimmed until the category is open.
-	SetOpacity(inRows ? 1.0f : 0.55f);
-	float y = 320;
+	// Middle row list (dimmed gently until opened)
+	SetOpacity(inRows ? 1.0f : 0.62f);
 	static const char* const headers[3] = { "STREAM", "DECODER", "ACCOUNT" };
-	Text(456, y, CAPS, headers[settingsCategory], DIM, 3);
-	y += 34;
+	Text(448, 282, CAPS, headers[settingsCategory], ACCENT, 3);
+	char optCount[32];
+	int catTotal = CategoryRowCount(settingsCategory);
+	_snprintf(optCount, sizeof(optCount), "%d option%s", catTotal, catTotal == 1 ? "" : "s");
+	optCount[sizeof(optCount) - 1] = 0;
+	TextRight(1264, 282, SMALL, optCount, DIM);
+	Rect(448, 310, 816, 1.0f, Alpha(LINE, 0.55f));
+
+	float y = 326;
 	bool developerStarted = false;
 	for (int i = 0; i < SETTINGS_ROWS; i++) {
 		SettingsRowId row = SETTINGS_ROW_IDS[i];
@@ -1277,58 +1668,218 @@ void DrawSettings() {
 			continue;
 		if (DeveloperRow(row) && !developerStarted) {
 			developerStarted = true;
-			y += 12;
+			y += 14;
 			int developerRows = 0;
 			for (int j = 0; j < SETTINGS_ROWS; j++)
 				developerRows += DeveloperRow(SETTINGS_ROW_IDS[j]) ? 1 : 0;
-			Shape(Box(444, y, 824, developerRows * 76.0f + 62, 0x00000000, 14).Outline(2, Alpha(WARN, 0.7f)));
-			Text(468, y + 14, CAPS, "DEVELOPER", WARN, 3);
-			Rect(610, y + 10, 196, 26, 0xFF3A2A10, 13);
-			TextMiddle(610, y + 23, 196, CHIP, "Debug builds only", WARN);
-			y += 52;
+			float devH = developerRows * 80.0f + 58.0f;
+			Shape(Box(436, y, 840, devH, Alpha(0xFF1A1408, 0.55f), 16).Outline(1.8f, Alpha(WARN, 0.65f)));
+			Shape(Box(436, y + 1, 840, 44, 0, 14).Vertical(Alpha(WARN, 0.14f), 0x00000000));
+			Text(460, y + 15, CAPS, "DEVELOPER", WARN, 3);
+			float bw = TextWidth(CHIP, "Debug builds only") + 24;
+			Shape(Box(598, y + 11, bw, 24, PING_WARN_BG, 12).Outline(1.0f, Alpha(WARN, 0.65f)));
+			TextMiddle(598, y + 23, bw, CHIP, "Debug builds only", WARN);
+			y += 48;
 		}
 		SettingsRow(row, y, inRows && i == settingsRow);
-		y += 76;
+		y += 80;
 	}
 	SetOpacity(1);
 
-	// What the selected row, or the category, is about
-	const float px = 1300, pw = 524;
-	Shape(Box(px, 320, pw, 600, SURFACE, 16).Outline(2, LINE));
+	// Right-hand detail card: vertical gradient, top accent bar, crisp typography
+	const float px = 1296, py = 282, pw = 528, ph = 678;
+	DWORD cardAccent = ACCENT;
+	DWORD cardAccentEnd = TEAL;
 	if (inRows) {
 		SettingsRowId current = SETTINGS_ROW_IDS[settingsRow];
-		std::string eyebrow = RowName(current);
-		for (size_t i = 0; i < eyebrow.size(); i++)
-			eyebrow[i] = (char)toupper((unsigned char)eyebrow[i]);
-		Text(px + 36, 356, CAPS, eyebrow.c_str(), ACCENT, 3);
-		Text(px + 36, 386, TITLE, RowValue(current).c_str(), current == ROW_SIGN_OUT ? DANGER : TEXT);
-		float noteY = 460;
-		// A red badge: 1080p and 60 fps play, but the console can't keep up with them yet. A green one on the choices
-		// that suit the console best.
-		bool experimental = (current == ROW_RESOLUTION && settings.resolution == RES_1080) ||
-			(current == ROW_FPS && settings.fps == 60);
-		bool recommended = (current == ROW_FPS && settings.fps == 30) ||
-			(current == ROW_THREADS && settings.decodeThreads == 4) ||
-			(current == ROW_DEBLOCKING && settings.deblocking == DEBLOCK_AUTO);
-		if (experimental || recommended) {
-			const char* label = experimental ? "EXPERIMENTAL" : "RECOMMENDED";
-			DWORD color = experimental ? DANGER : ACCENT;
-			float bw = TextWidth(CAPS, label) + 12 * 2 + 36;
-			Rect(px + 36, 456, bw, 36, experimental ? DANGER_BG : ACCENT_BG, 18);
-			Shape(Box(px + 36, 456, bw, 36, 0, 18).Outline(2, color));
-			Text(px + 54, 465, CAPS, label, color, 2);
-			noteY = 512;
+		if (current == ROW_SIGN_OUT) {
+			cardAccent = DANGER;
+			cardAccentEnd = Alpha(DANGER, 0.45f);
+		} else if (DeveloperRow(current)) {
+			cardAccent = WARN;
+			cardAccentEnd = Alpha(WARN, 0.45f);
+		} else if ((current == ROW_SERVER || current == ROW_PING) && ServerChoice().empty()) {
+			cardAccent = AUTO_BADGE;
+			cardAccentEnd = BRAND_TEAL;
 		}
-		TextWrapped(px + 36, noteY, pw - 72, LABEL, RowNote(current), MUTED, 32);
-		const char* tip = RowTip(current);
-		if (tip) {
-			Rect(px + 36, 840, pw - 72, 52, ACCENT_BG, 10);
-			Text(px + 56, 852, BODY, tip, ACCENT);
+	}
+	Shape(Box(px, py + 12, pw, ph, 0x80000000, 18).Soft(36));
+	Shape(Box(px, py, pw, ph, 0, 18).Vertical(0xFF1B1438, 0xFF0E0922).Outline(1.5f, Alpha(LINE, 0.9f)));
+	Shape(Box(px + 2, py + 2, pw - 4, 150, 0, 16).Vertical(Alpha(cardAccent, 0.14f), 0x00000000));
+	Shape(Box(px + 24, py + 1, pw - 48, 4, 0, 2).Horizontal(cardAccent, cardAccentEnd));
+
+	if (inRows) {
+		SettingsRowId current = SETTINGS_ROW_IDS[settingsRow];
+		if (current == ROW_SERVER || current == ROW_PING) {
+			ServerPingSnapshot snap = GetServerPingSnapshot();
+			std::string choice = ServerChoice();
+			bool isAuto = choice.empty();
+			const char* eyebrow = current == ROW_SERVER ? "SERVER REGION" : "LIVE LATENCY";
+			Text(px + 36, 318, CAPS, eyebrow, isAuto ? AUTO_BADGE : ACCENT, 3);
+			const char* modeText = isAuto ? "AUTO" : "MANUAL";
+			float modeW = TextWidth(CHIP, modeText, 1.0f) + 22.0f;
+			DrawModeBadge(px + pw - 36 - modeW, 311, isAuto);
+
+			DWORD bigColor = snap.state == PING_MEASURING ? ACCENT
+				: snap.state == PING_OK ? PingColor(snap.ms)
+				: snap.state == PING_FAILED ? DANGER
+				: DIM;
+			std::string bigValue = snap.state == PING_MEASURING ? std::string("Measuring...")
+				: FormatPingValue(snap);
+			Text(px + 36, 352, TITLE, bigValue.c_str(), bigColor);
+
+			std::string targetLabel = Fit(LABEL_BOLD, isAuto ? std::string("Auto (fastest)") : choice, 270);
+			Text(px + 36, 414, LABEL_BOLD, targetLabel.c_str(), TEXT);
+			const char* qual = PingQualityLabel(snap.state, snap.ms);
+			DWORD qualColor = snap.state == PING_MEASURING ? ACCENT
+				: snap.state == PING_OK ? PingColor(snap.ms)
+				: snap.state == PING_FAILED ? DANGER
+				: MUTED;
+			DWORD qualBg = snap.state == PING_MEASURING ? ACCENT_BG
+				: snap.state == PING_OK ? PingBgColor(snap.ms)
+				: snap.state == PING_FAILED ? DANGER_BG
+				: SURFACE2;
+			float qw = TextWidth(CHIP, qual) + 24.0f;
+			float qx = px + pw - 36 - qw;
+			Rect(qx, 414, qw, 28, qualBg, 14);
+			Shape(Box(qx, 414, qw, 28, 0x00000000, 14).Outline(1.5f, Alpha(qualColor, 0.65f)));
+			TextMiddle(qx, 428, qw, CHIP, qual, qualColor);
+
+			float meterW = pw - 72.0f;
+			DrawLatencyBar(px + 36, 458, meterW, 12, snap.state, snap.ms, SURFACE2);
+			Text(px + 36, 478, SMALL, "0 ms", DIM);
+			TextCentered(px + 36, 478, meterW, SMALL, "75 ms", DIM);
+			TextRight(px + 36 + meterW, 478, SMALL, "150+ ms", DIM);
+
+			TextWrapped(px + 36, 512, meterW, BODY, RowNote(current), MUTED, 25);
+
+			Rect(px + 36, 602, meterW, 1.0f, Alpha(LINE, 0.65f));
+			Text(px + 36, 618, CAPS, "MEASURED REGIONS", DIM, 2);
+			if (snap.regions.empty()) {
+				Text(px + 36, 656, BODY, "No regions reported by provider yet.", DIM);
+			} else {
+				std::vector<ServerRegionInfo> sorted = snap.regions;
+				std::sort(sorted.begin(), sorted.end(), CompareRegionLatency);
+				const size_t maxShown = 5;
+				std::vector<ServerRegionInfo> shown;
+				bool foundSelected = isAuto;
+				for (size_t i = 0; i < sorted.size() && shown.size() < maxShown; i++) {
+					shown.push_back(sorted[i]);
+					if (!isAuto && sorted[i].name == choice)
+						foundSelected = true;
+				}
+				if (!foundSelected) {
+					for (size_t i = maxShown; i < sorted.size(); i++) {
+						if (sorted[i].name == choice) {
+							shown[maxShown - 1] = sorted[i];
+							break;
+						}
+					}
+				}
+				char regCount[32];
+				_snprintf(regCount, sizeof(regCount), "%u of %u", (unsigned)shown.size(), (unsigned)sorted.size());
+				regCount[sizeof(regCount) - 1] = 0;
+				TextRight(px + pw - 36, 617, SMALL, regCount, DIM);
+
+				for (size_t i = 0; i < shown.size(); i++) {
+					const ServerRegionInfo& reg = shown[i];
+					float rx = px + 30, ry = 648 + i * 42.0f, rw = pw - 60, rh = 36.0f;
+					bool isSel = !isAuto && reg.name == choice;
+					bool isAutoBest = isAuto && i == 0 && reg.latencyMs >= 0;
+					if (isSel) {
+						Rect(rx, ry, rw, rh, Alpha(ACCENT, 0.16f), 9);
+						Shape(Box(rx, ry, rw, rh, 0x00000000, 9).Outline(1.5f, ACCENT));
+						Rect(rx + 6, ry + 9, 3, rh - 18, ACCENT, 1.5f);
+					} else if (isAutoBest) {
+						Rect(rx, ry, rw, rh, Alpha(AUTO_BADGE, 0.12f), 9);
+						Shape(Box(rx, ry, rw, rh, 0x00000000, 9).Outline(1.2f, Alpha(AUTO_BADGE, 0.6f)));
+						Rect(rx + 6, ry + 9, 3, rh - 18, AUTO_BADGE, 1.5f);
+					} else {
+						Rect(rx, ry, rw, rh, Alpha(SURFACE2, 0.42f), 9);
+					}
+					std::string rname = Fit(SMALL, reg.name, 206);
+					Text(rx + 16, ry + 8, SMALL, rname.c_str(), isSel || isAutoBest ? TEXT : MUTED);
+					float miniX = rx + 236, miniW = 136.0f, miniY = ry + 14;
+					Rect(miniX, miniY, miniW, 8, BG, 4);
+					if (reg.latencyMs >= 0) {
+						float mf = miniW * PingBarFraction(reg.latencyMs);
+						Rect(miniX, miniY, mf, 8, PingColor(reg.latencyMs), 4);
+						char mbuf[24];
+						_snprintf(mbuf, sizeof(mbuf), "%d ms", reg.latencyMs);
+						mbuf[sizeof(mbuf) - 1] = 0;
+						TextRight(rx + rw - 14, ry + 8, SMALL, mbuf, PingColor(reg.latencyMs));
+					} else {
+						TextRight(rx + rw - 14, ry + 8, SMALL, "--", DIM);
+					}
+				}
+			}
+
+			const char* tip = RowTip(current);
+			if (tip)
+				DrawSettingsTip(px, pw, 876, tip, isAuto ? AUTO_BADGE : ACCENT, isAuto ? AUTO_BADGE_BG : ACCENT_BG);
+		} else {
+			std::string eyebrow = RowName(current);
+			for (size_t i = 0; i < eyebrow.size(); i++)
+				eyebrow[i] = (char)toupper((unsigned char)eyebrow[i]);
+			Text(px + 36, 318, CAPS, eyebrow.c_str(), cardAccent, 3);
+			Text(px + 36, 352, TITLE, Fit(TITLE, RowValue(current), pw - 72).c_str(), current == ROW_SIGN_OUT ? DANGER : TEXT);
+
+			float noteY = 442;
+			bool experimental = (current == ROW_RESOLUTION && settings.resolution == RES_1080) ||
+				(current == ROW_FPS && settings.fps == 60);
+			bool recommended = (current == ROW_FPS && settings.fps == 30) ||
+				(current == ROW_THREADS && settings.decodeThreads == 4) ||
+				(current == ROW_DEBLOCKING && settings.deblocking == DEBLOCK_AUTO);
+			bool debugOnly = DeveloperRow(current);
+			if (experimental || recommended || debugOnly) {
+				const char* label = experimental ? "EXPERIMENTAL" : recommended ? "RECOMMENDED" : "DEBUG ONLY";
+				DWORD color = experimental ? DANGER : recommended ? PING_GOOD : WARN;
+				DWORD bg = experimental ? DANGER_BG : recommended ? PING_GOOD_BG : PING_WARN_BG;
+				float bw = TextWidth(CAPS, label, 2) + 40;
+				Rect(px + 36, 424, bw, 34, bg, 17);
+				Shape(Box(px + 36, 424, bw, 34, 0x00000000, 17).Outline(1.5f, Alpha(color, 0.8f)));
+				TextMiddle(px + 36, 441, bw, CAPS, label, color, 2);
+				noteY = 492;
+			}
+			Rect(px + 36, noteY - 18, pw - 72, 1.0f, Alpha(LINE, 0.65f));
+			TextWrapped(px + 36, noteY, pw - 72, LABEL, RowNote(current), MUTED, 32);
+
+			const char* tip = RowTip(current);
+			if (tip)
+				DrawSettingsTip(px, pw, 876, tip, ACCENT, ACCENT_BG);
 		}
 	} else {
-		Text(px + 36, 356, CAPS, "CATEGORY", ACCENT, 3);
-		Text(px + 36, 386, TITLE, CATEGORIES[settingsCategory], TEXT);
-		TextWrapped(px + 36, 460, pw - 72, LABEL, CategoryNote(settingsCategory), MUTED, 32);
+		Text(px + 36, 318, CAPS, "CATEGORY", ACCENT, 3);
+		Text(px + 36, 352, TITLE, CATEGORIES[settingsCategory], TEXT);
+		char badge[32];
+		int total = CategoryRowCount(settingsCategory);
+		_snprintf(badge, sizeof(badge), "%d OPTIONS", total);
+		badge[sizeof(badge) - 1] = 0;
+		float bw = TextWidth(CAPS, badge, 1.5f) + 36;
+		Shape(Box(px + 36, 422, bw, 30, ACCENT_BG, 15).Outline(1.2f, Alpha(ACCENT, 0.6f)));
+		TextMiddle(px + 36, 437, bw, CAPS, badge, ACCENT, 1.5f);
+
+		Rect(px + 36, 474, pw - 72, 1.0f, Alpha(LINE, 0.65f));
+		TextWrapped(px + 36, 492, pw - 72, BODY, CategoryNote(settingsCategory), MUTED, 28);
+
+		// Quick summary preview of options inside the focused category
+		Text(px + 36, 566, CAPS, "CURRENT VALUES", DIM, 2);
+		float ry = 594;
+		for (int i = 0; i < SETTINGS_ROWS && ry + 38 <= 864; i++) {
+			SettingsRowId row = SETTINGS_ROW_IDS[i];
+			if (CategoryOf(row) != settingsCategory)
+				continue;
+			Rect(px + 30, ry, pw - 60, 38, Alpha(SURFACE2, 0.48f), 9);
+			Text(px + 46, ry + 9, SMALL, RowName(row), row == ROW_SIGN_OUT ? DANGER : MUTED);
+			std::string rv = Fit(SMALL, RowValue(row), 190);
+			DWORD vc = row == ROW_SIGN_OUT ? DANGER : (row == ROW_PING ? PingColor(GetServerPingSnapshot().ms) : TEXT);
+			if (row == ROW_PING && GetServerPingSnapshot().state != PING_OK)
+				vc = MUTED;
+			TextRight(px + pw - 46, ry + 9, SMALL, rv.c_str(), vc);
+			ry += 44;
+		}
+
+		DrawSettingsTip(px, pw, 876, "Press A to open this category", ACCENT, ACCENT_BG);
 	}
 	VersionInfo();
 }
@@ -1337,63 +1888,21 @@ void QrTile(const char* url, float x, float y, float side);
 
 // Under the categories: this build's version, and where to get a newer one
 void VersionInfo() {
-	Text(98, 568, SMALL, "XLuna v" XLUNA_VERSION, DIM);
+	const float vx = 96, vy = 626, vw = 320;
 	std::string update = settings.checkUpdates ? UpdateAvailable() : std::string();
-	if (update.empty())
+	if (update.empty()) {
+		Shape(Box(vx, vy, vw, 66, 0, 14).Vertical(0xFF171130, 0xFF100B24).Outline(1.2f, Alpha(LINE, 0.78f)));
+		Circle(vx + 28, vy + 33, 5.0f, BRAND_GREEN);
+		Text(vx + 46, vy + 21, SMALL, "XLuna v" XLUNA_VERSION, MUTED);
 		return;
-	std::string title = "v" + update + " is out";
-	Text(98, 612, LABEL_BOLD, title.c_str(), ACCENT);
-	TextWrapped(98, 656, 300, SMALL, UpdateInstallable() ? "Install it from Account, or scan to download it yourself."
-		: "Scan to download it on your phone or PC, then copy it over this version.", MUTED, 28);
-	QrTile("https://" XLUNA_RELEASES "/latest", 98, 752, 168);
-}
-
-// Connect account: the stores, each linked or not, picked with up and down
-void ConnectWindow(float fade) {
-	std::vector<std::string> linked;
-	EnterCriticalSection(&stateLock);
-	linked = linkedStores;
-	LeaveCriticalSection(&stateLock);
-	SetOpacity(fade);
-	Rect(0, 0, 1920, 1080, 0xA6000000);
-	const float w = 760, rowH = 72, h = 236 + CONNECT_COUNT * (rowH + 8), x = (1920 - w) / 2,
-		y = (1080 - h) / 2 + (1 - fade) * 30;
-	Shape(Box(x, y + 20, w, h, 0x8C000000, 20).Soft(60));
-	Shape(Box(x, y, w, h, SURFACE, 20).Outline(2, LINE));
-	Mark(x + 48, y + 48, 56);
-	Text(x + 124, y + 52, TITLE, "Connect an account", TEXT);
-	TextWrapped(x + 124, y + 108, w - 172, LABEL, "You'll sign in to the store on your phone. Its games then show up "
-		"in your library.", MUTED, 30);
-	for (int i = 0; i < CONNECT_COUNT; i++) {
-		float ry = y + 200 + i * (rowH + 8);
-		bool on = i == connectRow;
-		bool isLinked = false;
-		for (size_t s = 0; s < linked.size() && !isLinked; s++)
-			isLinked = linked[s] == CONNECT_STORES[i];
-		Shape(Box(x + 48, ry, w - 96, rowH, SURFACE2, 10).Outline(on ? 3.0f : 0.0f, ACCENT));
-		Text(x + 76, ry + 21, LABEL_BOLD, StoreName(CONNECT_STORES[i]).c_str(), TEXT);
-		TextRight(x + w - 76, ry + 21, LABEL, isLinked ? "Connected" : "Not connected", isLinked ? ACCENT : MUTED);
 	}
-	SetOpacity(1);
-}
-
-// The store's sign-in page as a QR code while the worker waits for Amazon Luna to list the link
-void DrawLink(const std::string& store, const std::string& url, const std::string& line) {
-	Background(560, -420);
-	const float cx = 260, cw = 1400, cy = 200, ch = 640;
-	Shape(Box(cx, cy, cw, ch, SURFACE, 20).Outline(2, LINE));
-	const float side = 560;
-	QrTile(url.c_str(), cx + cw - 60 - side, cy + 60, side);
-	float tw = cw - 60 - side - 60 - 64;
-	std::string title = "Connect " + store;
-	Text(cx + 64, cy + 60, TITLE, title.c_str(), TEXT);
-	std::string steps[3] = { "1   Scan the code with your phone",
-		"2   Sign in to " + store + " and allow Amazon Luna", "3   Your phone then shows a page that can't load: that's fine, this screen moves on by itself" };
-	for (int i = 0; i < 3; i++)
-		TextWrapped(cx + 64, cy + 150 + i * 90, tw, LABEL, steps[i].c_str(), TEXT, 30);
-	TextWrapped(cx + 64, cy + 450, tw, LABEL, line.c_str(), MUTED, 30);
-	static const char* const hints[] = { "B", "Cancel" };
-	HintBar(hints, 1);
+	Shape(Box(vx, vy, vw, 334, 0, 16).Vertical(0xFF1A1336, 0xFF100B24).Outline(1.5f, Alpha(ACCENT, 0.65f)));
+	Text(vx + 24, vy + 18, SMALL, "XLuna v" XLUNA_VERSION, DIM);
+	std::string title = "v" + update + " is out";
+	Text(vx + 24, vy + 46, LABEL_BOLD, title.c_str(), ACCENT);
+	TextWrapped(vx + 24, vy + 82, vw - 48, SMALL, UpdateInstallable() ? "Install it from Account, or scan to download it."
+		: "Scan to download, then copy over this version.", MUTED, 22);
+	QrTile("https://" XLUNA_RELEASES "/latest", vx + (vw - 156) * 0.5f, vy + 154, 156);
 }
 
 // ---- The browsing screen ----
@@ -1444,11 +1953,6 @@ void DrawBrowse() {
 		HintBar(hints, 2);
 		break;
 	}
-	case FOCUS_CONNECT: {
-		static const char* const hints[] = { "A", "Connect", "B", "Close" };
-		HintBar(hints, 2);
-		break;
-	}
 	default: {
 		char position[32] = "";
 		if (tab == TAB_RECENT || tab == TAB_ALL) {
@@ -1468,10 +1972,6 @@ void DrawBrowse() {
 		Dialog(title.c_str(), "XLuna downloads it from GitHub and restarts. Your login and settings stay.",
 			"Not now", "Update", updateRow, updateFade.value, false, true);
 	}
-	static Anim connectFade;
-	connectFade.To(focus == FOCUS_CONNECT ? 1.0f : 0.0f, 16);
-	if (connectFade.value > 0.01f)
-		ConnectWindow(connectFade.value);
 	quitFade.To(focus == FOCUS_QUIT ? 1.0f : 0.0f, 16);
 	if (quitFade.value > 0.01f)
 		Dialog("Quit XLuna?", "You'll go back to the Xbox dashboard. You stay signed in for next time.", "Stay",
@@ -1582,9 +2082,26 @@ void DrawProviderPicker(const std::vector<std::string>& logins, int choice, int 
 }
 
 void DrawStatus(const char* status) {
-	Background(560, -420);
-	Logo((1920 - LogoWidth(true)) / 2, 300, true);
-	// The first line big, anything after a newline (such as why Amazon Luna refused) smaller below it
+	Rect(0, 0, 1920, 1080, BG);
+	float pulse = 0.5f + 0.5f * sinf(Ms() / 520.0f);
+	// Soft ambient glow behind the centered logo mark
+	Shape(Box(960 - 380, 390 - 380, 760, 760, Alpha(BRAND_TEAL, 0.14f + 0.08f * pulse), 380).Soft(280));
+	Shape(Box(960 - 240, 390 - 240, 480, 480, Alpha(BRAND_GREEN, 0.10f + 0.06f * pulse), 240).Soft(180));
+
+	// Large centered XLuna mark with pulsing outer halo ring
+	const float markSize = 156.0f;
+	const float mx = (1920 - markSize) / 2, my = 276;
+	Ring(960, my + markSize / 2, 104 + 10 * pulse, 3, Alpha(BRAND_GREEN, 0.18f + 0.18f * pulse));
+	Mark(mx, my, markSize);
+
+	// Wordmark beneath the mark
+	float wBold = TextWidth(LOGO_BOLD_LARGE, "X", 2);
+	float wLight = TextWidth(LOGO_LIGHT_LARGE, "LUNA", 2);
+	float wx = (1920 - (wBold + 8 + wLight)) / 2;
+	float endX = Text(wx, 466, LOGO_BOLD_LARGE, "X", TEXT, 2);
+	Text(endX + 8, 466, LOGO_LIGHT_LARGE, "LUNA", BRAND_GREEN, 2);
+
+	// The first line big, anything after a newline smaller below it
 	std::string first = status, detail;
 	size_t newline = first.find('\n');
 	if (newline != std::string::npos) {
@@ -1592,23 +2109,26 @@ void DrawStatus(const char* status) {
 		first.erase(newline);
 	}
 	const char* line = first.c_str();
-	if (!detail.empty())
-		TextCentered(0, 532, 1920, BODY, Fit(BODY, detail, 1600).c_str(), MUTED);
-	std::string text = Fit(H2, line, 1500);
-	float w = TextWidth(H2, text.c_str());
+	std::string text = Fit(H2, line, 1400);
 	bool waiting = !g_relaunch && !strstr(line, "Press");
+	TextCentered(0, 558, 1920, H2, text.c_str(), TEXT);
+	if (!detail.empty())
+		TextCentered(0, 610, 1920, BODY, Fit(BODY, detail, 1400).c_str(), MUTED);
+
+	// Sleek animated progress track
 	if (waiting) {
-		Spinner((1920 - w) / 2 - 10, 486, 14);
-		Text((1920 - w) / 2 + 22, 468, H2, text.c_str(), TEXT);
-	} else {
-		Text((1920 - w) / 2, 468, H2, text.c_str(), TEXT);
+		const float bw = 420, bh = 6, bx = (1920 - bw) / 2, by = detail.empty() ? 626.0f : 656.0f;
+		Rect(bx, by, bw, bh, Alpha(SURFACE2, 0.9f), 3);
+		float phase = (float)(Ms() % 1600) / 1600.0f;
+		float segW = 140.0f;
+		float sx = bx + (bw - segW) * (0.5f - 0.5f * cosf(phase * 6.2831853f));
+		Shape(Box(sx, by, segW, bh, 0, 3).Horizontal(BRAND_GREEN, BRAND_TEAL));
 	}
 #if GFN_DEVELOPER_OPTIONS
-	// The log, for debugging
 	char lines[LOG_LINES][LOG_LINE_LENGTH];
-	int count = LogCopyLines(lines, 14 < LOG_LINES ? 14 : LOG_LINES);
+	int count = LogCopyLines(lines, 10 < LOG_LINES ? 10 : LOG_LINES);
 	for (int i = 0; i < count; i++)
-		Text(96, 600 + i * 26.0f, SMALL, Fit(SMALL, lines[i], 1728).c_str(), DIM);
+		Text(96, 700 + i * 26.0f, SMALL, Fit(SMALL, lines[i], 1728).c_str(), DIM);
 #endif
 	if (g_relaunch && strstr(line, "Press A")) {
 		static const char* const hints[] = { "A", "Game list", "BACK", "Quit" };
@@ -1634,42 +2154,206 @@ bool StartTip(const OverlayView& view) {
 	return videoSince && Ms() - videoSince < TIP_MS && !view.menu && !view.keyboard && !view.confirmExit;
 }
 
+// Keycap pill for controller shortcuts inside the in-game overlay; returns the x after the pill
+float Keycap(float x, float y, float h, const char* text, DWORD fill, DWORD border, DWORD textColor) {
+	float w = TextWidth(KEY, text, 0.5f) + 22;
+	if (w < 44)
+		w = 44;
+	Shape(Box(x, y, w, h, fill, h * 0.5f).Outline(1.5f, border));
+	TextMiddle(x, y + h * 0.5f, w, KEY, text, textColor, 0.5f);
+	return x + w;
+}
+
+float HintWidth(const char* button, const char* label) {
+	bool face = !strcmp(button, "A") || !strcmp(button, "B") || !strcmp(button, "X") || !strcmp(button, "Y");
+	float w;
+	if (face) {
+		w = 34;
+	} else {
+		Font font = (unsigned char)button[0] >= 0x80 ? LABEL_BOLD : KEY;
+		w = TextWidth(font, button) + 26;
+		if (w < 48)
+			w = 48;
+	}
+	return w + 10 + TextWidth(BODY, label);
+}
+
+// Clean geometric vector icons for the 5 in-game overlay menu rows
+void DrawMenuIcon(int row, float cx, float cy, DWORD color) {
+	switch (row) {
+	case 0:  // Back to game: play triangle outline
+		Line(cx - 6, cy - 9.5f, cx - 6, cy + 9.5f, 2.8f, color, color);
+		Line(cx - 6, cy - 9.5f, cx + 9.5f, cy, 2.8f, color, color);
+		Line(cx - 6, cy + 9.5f, cx + 9.5f, cy, 2.8f, color, color);
+		break;
+	case 1:  // Mouse cursor: precision crosshair
+		Ring(cx, cy, 8.0f, 2.2f, color);
+		Circle(cx, cy, 2.3f, color);
+		Line(cx, cy - 12.5f, cx, cy - 8.5f, 2.2f, color, color);
+		Line(cx, cy + 8.5f, cx, cy + 12.5f, 2.2f, color, color);
+		Line(cx - 12.5f, cy, cx - 8.5f, cy, 2.2f, color, color);
+		Line(cx + 8.5f, cy, cx + 12.5f, cy, 2.2f, color, color);
+		break;
+	case 2:  // Keyboard: compact key grid
+		Shape(Box(cx - 13, cy - 9, 26, 18, 0x00000000, 4).Outline(2.2f, color));
+		for (int c = 0; c < 4; c++) {
+			Rect(cx - 8.8f + c * 5.0f, cy - 5.2f, 2.6f, 2.4f, color, 0.7f);
+			Rect(cx - 8.8f + c * 5.0f, cy - 1.2f, 2.6f, 2.4f, color, 0.7f);
+		}
+		Rect(cx - 6.5f, cy + 3.1f, 13.0f, 2.2f, color, 1.0f);
+		break;
+	case 3:  // Leave game running: pause bars in subtle ring
+		Ring(cx, cy, 11.5f, 2.0f, Alpha(color, 0.55f));
+		Rect(cx - 4.8f, cy - 5.2f, 3.4f, 10.4f, color, 1.4f);
+		Rect(cx + 1.4f, cy - 5.2f, 3.4f, 10.4f, color, 1.4f);
+		break;
+	case 4:  // Exit game: power arc and top stem
+		{
+			const int segs = 12;
+			const float r = 9.5f;
+			const float startA = -1.02f;
+			const float spanA = 5.18f;
+			for (int i = 0; i < segs; i++) {
+				float a0 = startA + spanA * (i / (float)segs);
+				float a1 = startA + spanA * ((i + 1) / (float)segs);
+				Line(cx + r * cosf(a0), cy + r * sinf(a0), cx + r * cosf(a1), cy + r * sinf(a1), 2.4f, color, color);
+			}
+			Line(cx, cy - 12.0f, cx, cy - 3.0f, 2.4f, color, color);
+		}
+		break;
+	}
+}
+
 void DrawMenu(const OverlayView& view) {
 	menuSlide.To(view.menu ? 0.0f : 1.0f, 18);
 	if (menuSlide.value > 0.99f)
 		return;
 	float slide = menuSlide.value;
 	SetOpacity(1 - slide);
-	Rect(0, 0, 1920, 1080, 0x8C000000);
-	float dx = -slide * 560;
-	Rect(dx, 0, 560, 1080, Alpha(SURFACE, 0.96f));
-	Mark(dx + 72, 72, 44);
+	// Subtle left-to-right scrim keeps the right side of the game readable
+	Shape(Box(0, 0, 1920, 1080, 0).Horizontal(0xD406040F, 0x6206040F));
+
+	const float pw = 544, ph = 1024, py = 28;
+	const float dx = -slide * (pw + 56);
+	const float px = dx + 28;
+	const float cx = px + 36, cw = pw - 72;
+
+	// Floating drawer shadow, gradient navy body, top ambient glow and crisp edge stripe
+	Shape(Box(px + 6, py + 12, pw, ph, 0xA0000000, 24).Soft(54));
+	Shape(Box(px, py, pw, ph, 0, 24).Vertical(Alpha(SURFACE, 0.97f), Alpha(0xFF0D0820, 0.98f))
+		.Outline(1.5f, Alpha(LINE, 0.9f)));
+	Shape(Box(px + 2, py + 2, pw - 4, 210, 0, 22).Vertical(Alpha(ACCENT, 0.14f), 0x00000000));
+	Shape(Box(px + 1, py + 28, 4, ph - 56, 0, 2).Vertical(Alpha(ACCENT, 0.9f), Alpha(TEAL, 0.35f)));
+
+	// Header: logo mark, uppercase label, live IN GAME badge, game title and session chip
+	Mark(cx, py + 32, 46);
+	Text(cx + 60, py + 36, CAPS, "XLUNA OVERLAY", Alpha(TEXT, 0.95f), 1.4f);
+	Text(cx + 60, py + 57, SMALL, "Quick controls", DIM);
+
+	const char* badge = "IN GAME";
+	float bw = TextWidth(CHIP, badge, 1.0f) + 38;
+	float bx = px + pw - 36 - bw, by = py + 40;
+	Shape(Box(bx, by, bw, 28, Alpha(ACCENT_BG, 0.92f), 14).Outline(1.2f, Alpha(ACCENT, 0.6f)));
+	Circle(bx + 15, by + 14, 4.0f, ACCENT);
+	TextMiddle(bx + 26, by + 14, bw - 34, CHIP, badge, ACCENT, 1.0f);
+
 	char title[128];
 	EnterCriticalSection(&stateLock);
 	strcpy(title, playingTitle);
 	DWORD since = playingSince;
 	LeaveCriticalSection(&stateLock);
-	Text(dx + 72, 150, TITLE, Fit(TITLE, title[0] ? title : "In game", 440).c_str(), TEXT);
+	Text(cx, py + 104, TITLE, Fit(TITLE, title[0] ? title : "In game", cw).c_str(), TEXT);
+
 	char playing[64];
-	_snprintf(playing, sizeof(playing), "Playing for %u min", since ? (Ms() - since) / 60000 : 0);
+	_snprintf(playing, sizeof(playing), "Playing %u min", since ? (Ms() - since) / 60000 : 0);
 	playing[sizeof(playing) - 1] = 0;
-	Text(dx + 74, 206, BODY, playing, MUTED);
-	static const char* const notes[MENU_ROWS] = { "Close this menu", "Left stick moves, A/B/X click",
-		"Type with the on-screen keyboard", "Resume later, here or on another device",
-		"End the session and return to your games" };
-	menuRowY.To(290 + view.menuRow * 110.0f, 22);
-	Shape(Box(dx + 48, menuRowY.value, 464, 92, SURFACE2, 12).Outline(2, ACCENT));
-	for (int row = 0; row < MENU_ROWS; row++) {
-		float y = 290 + row * 110.0f;
-		bool on = row == view.menuRow;
-		Text(dx + 80, y + 18, LABEL_BOLD, OverlayMenuLabel(row, view), row == 4 ? DANGER : TEXT);
-		Text(dx + 80, y + 54, SMALL, notes[row], on && row != 4 ? ACCENT : MUTED);
-		if (row == 1)
-			Toggle(dx + 432, y + 32, view.cursor);
+	float chipW = TextWidth(CHIP, playing) + 36;
+	float chipY = py + 162;
+	Shape(Box(cx, chipY, chipW, 28, Alpha(SURFACE2, 0.85f), 14).Outline(1.0f, Alpha(LINE, 0.8f)));
+	Circle(cx + 14, chipY + 14, 3.5f, TEAL);
+	TextMiddle(cx + 22, chipY + 14, chipW - 30, CHIP, playing, MUTED);
+
+	if (view.cursor) {
+		const char* mBadge = "MOUSE ON";
+		float mw = TextWidth(CHIP, mBadge, 0.6f) + 28;
+		float mx = cx + chipW + 10;
+		Shape(Box(mx, chipY, mw, 28, Alpha(ACCENT_BG, 0.85f), 14).Outline(1.0f, Alpha(ACCENT, 0.55f)));
+		TextMiddle(mx, chipY + 14, mw, CHIP, mBadge, 0xFFE6BDFF, 0.6f);
 	}
-	Text(dx + 72, 950, SMALL, "Hold BACK + START for 3 seconds to force quit", DIM);
-	float x = Hint(dx + 96, 1010, "A", "Select") + 40;
-	Hint(x, 1010, "B", "Back to game");
+
+	Rect(cx, py + 214, cw, 1.5f, Alpha(LINE, 0.85f));
+
+	// Action rows with animated selection card, vector icons and mouse toggle
+	static const char* const notes[MENU_ROWS] = {
+		"Close this menu and resume",
+		"Left stick moves, A/B/X click",
+		"Type with the on-screen keyboard",
+		"Resume later from your library",
+		"End session and return home"
+	};
+	const float listY = py + 238;
+	const float rowH = 84, rowStep = 96;
+	menuRowY.To(listY + view.menuRow * rowStep, 22);
+
+	bool dangerSel = view.menuRow == 4;
+	DWORD selAccent = dangerSel ? DANGER : ACCENT;
+	DWORD selFillL = dangerSel ? Alpha(DANGER_BG, 0.96f) : Alpha(0xFF2D1B52, 0.96f);
+	DWORD selFillR = dangerSel ? Alpha(0xFF2A1424, 0.92f) : Alpha(SURFACE2, 0.92f);
+	Shape(Box(cx - 8, menuRowY.value + 4, cw + 16, rowH, Alpha(selAccent, 0.14f), 14).Soft(20));
+	Shape(Box(cx - 8, menuRowY.value, cw + 16, rowH, 0, 14)
+		.Horizontal(selFillL, selFillR).Outline(1.8f, Alpha(selAccent, 0.88f)));
+	Rect(cx - 1, menuRowY.value + 20, 4.5f, rowH - 40, selAccent, 2.25f);
+
+	for (int row = 0; row < MENU_ROWS; row++) {
+		float ry = listY + row * rowStep;
+		bool on = row == view.menuRow;
+		bool isDanger = row == 4;
+		float midY = ry + rowH * 0.5f;
+
+		DWORD iconBg = on ? Alpha(isDanger ? DANGER : ACCENT, 0.22f) : Alpha(SURFACE2, 0.55f);
+		DWORD iconBorder = on ? Alpha(isDanger ? DANGER : ACCENT, 0.45f) : Alpha(LINE, 0.55f);
+		DWORD iconFg = isDanger ? DANGER : (on ? TEXT : MUTED);
+		Shape(Box(cx + 14, midY - 22, 44, 44, iconBg, 12).Outline(1.2f, iconBorder));
+		DrawMenuIcon(row, cx + 36, midY, iconFg);
+
+		DWORD labelColor = isDanger ? DANGER : (on ? TEXT : Alpha(TEXT, 0.88f));
+		DWORD noteColor = on ? (isDanger ? Alpha(DANGER, 0.92f) : 0xFFE2B8FF) : MUTED;
+		Text(cx + 72, ry + 15, LABEL_BOLD, OverlayMenuLabel(row, view), labelColor);
+		Text(cx + 72, ry + 49, SMALL, notes[row], noteColor);
+		if (row == 1)
+			Toggle(cx + cw - 68, midY - 14, view.cursor);
+	}
+
+	// Compact bottom controls card with accurate shortcuts
+	const float cardY = py + 742, cardH = 160;
+	Shape(Box(cx - 8, cardY, cw + 16, cardH, Alpha(0xFF0A0618, 0.72f), 16)
+		.Outline(1.2f, Alpha(LINE, 0.85f)));
+	Text(cx + 12, cardY + 14, CAPS, "SHORTCUTS", DIM, 1.4f);
+
+	const float sRight = cx + cw - 8;
+	float sy = cardY + 46;
+	float sx = Keycap(cx + 12, sy, 26, "L3", SURFACE2, Alpha(ACCENT, 0.65f), TEXT);
+	sx = Text(sx + 6, sy + 4, SMALL, "+", MUTED) + 6;
+	Keycap(sx, sy, 26, "R3", SURFACE2, Alpha(ACCENT, 0.65f), TEXT);
+	TextRight(sRight, sy + 4, SMALL, "Mouse mode", MUTED);
+
+	sy += 36;
+	sx = Text(cx + 12, sy + 4, SMALL, "Hold", MUTED) + 8;
+	sx = Keycap(sx, sy, 26, "BACK", SURFACE2, Alpha(ACCENT, 0.65f), TEXT);
+	Text(sx + 8, sy + 4, SMALL, "1.5s", DIM);
+	TextRight(sRight, sy + 4, SMALL, "Menu", MUTED);
+
+	sy += 36;
+	sx = Text(cx + 12, sy + 4, SMALL, "Hold", MUTED) + 8;
+	sx = Keycap(sx, sy, 26, "L3", SURFACE2, Alpha(DANGER, 0.55f), TEXT);
+	sx = Text(sx + 5, sy + 4, SMALL, "+", MUTED) + 5;
+	sx = Keycap(sx, sy, 26, "R3", SURFACE2, Alpha(DANGER, 0.55f), TEXT);
+	Text(sx + 8, sy + 4, SMALL, "3s", DIM);
+	TextRight(sRight, sy + 4, SMALL, "Force quit", Alpha(DANGER, 0.9f));
+
+	// Bottom button legend
+	float hx = Hint(cx, py + ph - 66, "A", "Select") + 44;
+	Hint(hx, py + ph - 66, "B", "Back to game");
 	SetOpacity(1);
 }
 
@@ -1686,8 +2370,44 @@ void DrawExitConfirm(const OverlayView& view) {
 	Dialog(title, "This ends your session on the cloud PC. Progress the game hasn't saved will be lost.",
 		"Keep playing", "Exit game", view.confirmRow, exitFade.value, true);
 	SetOpacity(exitFade.value);
-	float x = Hint(96, 1010, "A", "Select") + 40;
-	Hint(x, 1010, "B", "Keep playing");
+	float hw = HintWidth("A", "Select") + 40 + HintWidth("B", "Keep playing");
+	float pw = hw + 56, px = (1920 - pw) * 0.5f, py = 978;
+	Shape(Box(px, py + 8, pw, 54, 0x80000000, 27).Soft(28));
+	Shape(Box(px, py, pw, 54, Alpha(SURFACE, 0.92f), 27).Outline(1.2f, Alpha(LINE, 0.85f)));
+	float x = Hint(px + 28, py + 10, "A", "Select") + 40;
+	Hint(x, py + 10, "B", "Keep playing");
+	SetOpacity(1);
+}
+
+void DrawBackHoldHint(const OverlayView& view) {
+	float p = view.backHoldProgress;
+	if (p <= 0.01f)
+		return;
+	if (p > 1.0f)
+		p = 1.0f;
+	float fade = p < 0.15f ? p / 0.15f : 1.0f;
+	SetOpacity(fade);
+
+	const char* label = view.menu ? "Closing menu" : "Opening menu";
+	char pct[16];
+	_snprintf(pct, sizeof(pct), "%d%%", (int)(p * 100.0f + 0.5f));
+	pct[sizeof(pct) - 1] = 0;
+
+	const float w = 336, h = 76;
+	const float x = 1920 - w - 48, y = 44;
+	Shape(Box(x, y + 10, w, h, 0x90000000, 18).Soft(32));
+	Shape(Box(x, y, w, h, 0, 18).Vertical(Alpha(SURFACE, 0.96f), Alpha(0xFF0E0922, 0.97f))
+		.Outline(1.5f, Alpha(ACCENT, 0.65f)));
+
+	float kx = Keycap(x + 16, y + 14, 26, "BACK", SURFACE2, Alpha(ACCENT, 0.75f), TEXT);
+	Text(kx + 12, y + 17, BODY, label, TEXT);
+	TextRight(x + w - 18, y + 20, CHIP, pct, ACCENT);
+
+	const float trackX = x + 16, trackY = y + h - 18, trackW = w - 32, trackH = 7;
+	Rect(trackX, trackY, trackW, trackH, Alpha(LINE, 0.95f), 3.5f);
+	float fillW = trackW * p;
+	if (fillW > 1.0f)
+		Shape(Box(trackX, trackY, fillW, trackH, 0, 3.5f).Horizontal(ACCENT, TEAL));
 	SetOpacity(1);
 }
 
@@ -1749,12 +2469,42 @@ void DrawKeyboard(const OverlayView& view) {
 }
 
 void DrawCursorHint() {
-	const char* hint = g_mouseMode ?
-		"XLuna mouse   A: left click   B: right click   X: middle   Y: keyboard   BACK + START: exit mouse" :
-		"Cursor   A: click   B: right click   X: middle   Y: keyboard   BACK + START: menu";
-	float w = TextWidth(BODY, hint) + 48;
-	Rect((1920 - w) / 2, 984, w, 48, Alpha(SURFACE, 0.9f), 24);
-	Text((1920 - w) / 2 + 24, 996, BODY, hint, TEXT);
+	struct Item { const char* key; const char* label; };
+	static const Item mouseItems[] = {
+		{ "A", "Left" }, { "B", "Right" }, { "X", "Middle" }, { "Y", "Keyboard" },
+		{ "L3+R3", "Exit mouse" }, { "Hold BACK", "Menu" }
+	};
+	static const Item cursorItems[] = {
+		{ "A", "Click" }, { "B", "Right" }, { "X", "Middle" }, { "Y", "Keyboard" },
+		{ "Hold BACK", "Menu" }
+	};
+	const Item* items = g_mouseMode ? mouseItems : cursorItems;
+	const int count = g_mouseMode ? 6 : 5;
+	const char* badge = g_mouseMode ? "MOUSE MODE" : "CURSOR MODE";
+	const float gap = 24;
+
+	float totalW = 14 + TextWidth(CAPS, badge, 1.0f) + 22;
+	for (int i = 0; i < count; i++) {
+		totalW += HintWidth(items[i].key, items[i].label);
+		if (i + 1 < count)
+			totalW += gap;
+	}
+	const float pw = totalW + 52, ph = 56;
+	const float px = (1920 - pw) * 0.5f, py = 978;
+	Shape(Box(px, py + 10, pw, ph, 0x90000000, ph * 0.5f).Soft(32));
+	Shape(Box(px, py, pw, ph, 0, ph * 0.5f).Vertical(Alpha(SURFACE, 0.94f), Alpha(0xFF0E0922, 0.96f))
+		.Outline(1.5f, Alpha(LINE, 0.9f)));
+
+	float x = px + 26;
+	Circle(x + 4, py + ph * 0.5f, 4.0f, ACCENT);
+	x = Text(x + 14, py + 19, CAPS, badge, ACCENT, 1.0f);
+	Rect(x + 10, py + 16, 1.5f, 24, Alpha(LINE, 0.9f));
+	x += 22;
+	for (int i = 0; i < count; i++) {
+		x = Hint(x, py + 11, items[i].key, items[i].label);
+		if (i + 1 < count)
+			x += gap;
+	}
 }
 
 // The start tip: how to open the menu, closing on its own
@@ -1829,22 +2579,46 @@ void DrawStartTip() {
 	DWORD shown = Ms() - videoSince;
 	float fade = shown < 300 ? shown / 300.0f : shown > TIP_MS - 400 ? (TIP_MS - shown) / 400.0f : 1;
 	SetOpacity(fade);
-	const float w = 600, h = 150, x = (1920 - w) / 2, y = 1080 - 96 - h + (1 - fade) * 30;
-	Shape(Box(x, y + 16, w, h, 0x80000000, 20).Soft(48));
-	Shape(Box(x, y, w, h, Alpha(SURFACE, 0.94f), 20).Outline(2, LINE));
-	Mark(x + 32, y + 32, 40);
-	Text(x + 92, y + 30, H2, "Open the menu anytime", TEXT);
-	Text(x + 92, y + 70, BODY, "Mouse cursor, keyboard or exit game", MUTED);
-	float kx = x + 92, ky = y + 102;
-	Shape(Box(kx, ky, 92, 34, SURFACE2, 17).Outline(2, ACCENT));
-	TextMiddle(kx, ky + 17, 92, KEY, "BACK", TEXT, 1);
-	TextMiddle(kx + 92, ky + 17, 36, LABEL, "+", MUTED);
-	Shape(Box(kx + 128, ky, 92, 34, SURFACE2, 17).Outline(2, ACCENT));
-	TextMiddle(kx + 128, ky + 17, 92, KEY, "START", TEXT, 1);
-	Text(kx + 236, ky + 6, BODY, "press together", MUTED);
+	const float w = 640, h = 192;
+	const float x = (1920 - w) * 0.5f, y = 1080 - 92 - h + (1 - fade) * 28;
+
+	Shape(Box(x, y + 16, w, h, 0x90000000, 22).Soft(52));
+	Shape(Box(x, y, w, h, 0, 22).Vertical(Alpha(SURFACE, 0.96f), Alpha(0xFF0E0922, 0.97f))
+		.Outline(1.8f, Alpha(ACCENT, 0.55f)));
+	Shape(Box(x + 2, y + 26, 4, h - 52, 0, 2).Vertical(ACCENT, TEAL));
+
+	Mark(x + 30, y + 26, 42);
+	Text(x + 88, y + 28, H2, "In-game controls", TEXT);
+
+	const char* tag = "XLUNA";
+	float tw = TextWidth(CHIP, tag, 1.0f) + 28;
+	Shape(Box(x + w - 30 - tw, y + 32, tw, 26, Alpha(ACCENT_BG, 0.9f), 13).Outline(1.2f, Alpha(ACCENT, 0.55f)));
+	TextMiddle(x + w - 30 - tw, y + 45, tw, CHIP, tag, ACCENT, 1.0f);
+
+	Rect(x + 88, y + 78, w - 118, 1.5f, Alpha(LINE, 0.85f));
+
+	const float descX = x + 312;
+	// Row 1: Hold [BACK] 1.5s -> Open XLuna menu
+	float ry = y + 94;
+	float kx = Text(x + 88, ry + 4, BODY, "Hold", MUTED) + 8;
+	kx = Keycap(kx, ry, 28, "BACK", SURFACE2, Alpha(ACCENT, 0.75f), TEXT);
+	Text(kx + 8, ry + 4, BODY, "1.5s", DIM);
+	Text(descX, ry + 4, BODY, "Open XLuna menu", TEXT);
+
+	// Row 2: Press [L3] + [R3] -> Mouse cursor mode
+	ry += 40;
+	kx = Text(x + 88, ry + 4, BODY, "Press", MUTED) + 8;
+	kx = Keycap(kx, ry, 28, "L3", SURFACE2, Alpha(ACCENT, 0.75f), TEXT);
+	kx = Text(kx + 6, ry + 4, BODY, "+", MUTED) + 6;
+	Keycap(kx, ry, 28, "R3", SURFACE2, Alpha(ACCENT, 0.75f), TEXT);
+	Text(descX, ry + 4, BODY, "Mouse cursor mode", TEXT);
+
 	float left = 1 - (float)shown / TIP_MS;
-	Rect(x + 20, y + h - 6, w - 40, 3, LINE, 2);
-	Rect(x + 20, y + h - 6, (w - 40) * (left > 0 ? left : 0), 3, ACCENT, 2);
+	if (left < 0)
+		left = 0;
+	Rect(x + 24, y + h - 10, w - 48, 3, Alpha(LINE, 0.9f), 2);
+	if (left > 0.005f)
+		Shape(Box(x + 24, y + h - 10, (w - 48) * left, 3, 0, 2).Horizontal(ACCENT, TEAL));
 	SetOpacity(1);
 }
 
@@ -1884,9 +2658,12 @@ bool SwitchTab(int to) {
 	tab = to;
 	contentFade.Jump(0);
 	ringAlpha.Jump(0);
+	ringW.Jump(TILE_W);
+	ringH.Jump(TILE_H);
 	if (tab == TAB_SETTINGS) {
 		settings = SettingsLoad();
 		settingsRow = 0;
+		SyncServerPingCache(ServerChoice());
 	}
 	if (tab == TAB_ALL && !allLoaded) {
 		FinishMenu(MENU_LOAD_ALL);
@@ -1945,6 +2722,8 @@ void SettingsInput(WORD pressed) {
 					settingsRow = i;
 					break;
 				}
+			if (settingsCategory == 0)
+				MaybeTriggerInitialServerPing();
 		}
 		if (pressed & XINPUT_GAMEPAD_B)
 			focus = FOCUS_TABS;
@@ -1958,6 +2737,8 @@ void SettingsInput(WORD pressed) {
 			i = (i + step + SETTINGS_ROWS) % SETTINGS_ROWS;
 		} while (CategoryOf(SETTINGS_ROW_IDS[i]) != settingsCategory);
 		settingsRow = i;
+		if (SETTINGS_ROW_IDS[settingsRow] == ROW_SERVER || SETTINGS_ROW_IDS[settingsRow] == ROW_PING)
+			MaybeTriggerInitialServerPing();
 	}
 	SettingsRowId row = SETTINGS_ROW_IDS[settingsRow];
 	int step = (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1 : (pressed & XINPUT_GAMEPAD_DPAD_LEFT) ? -1 : 0;
@@ -2004,12 +2785,20 @@ void SettingsInput(WORD pressed) {
 			int n = (int)choices.size();
 			settings.server = choices[(at + step + n) % n];
 			settings.serverProvider = settings.server.empty() ? std::string() : provider;
+			SaveSettings();
+			RequestServerPing(settings.server);
 			break;
 		}
+		case ROW_PING:
+			break;
 		case ROW_RECORD: settings.record = !settings.record; break;
 		case ROW_SCREENSHOTS: settings.screenshots = !settings.screenshots; break;
 		default: break;
 		}
+	}
+	if ((pressed & XINPUT_GAMEPAD_A) && (row == ROW_SERVER || row == ROW_PING)) {
+		RequestServerPing(ServerChoice());
+		return;
 	}
 	if ((pressed & XINPUT_GAMEPAD_A) && row == ROW_BENCHMARK) {
 		SaveSettings();
@@ -2040,12 +2829,6 @@ void SettingsInput(WORD pressed) {
 	if ((pressed & XINPUT_GAMEPAD_A) && row == ROW_SIGN_OUT) {
 		focus = FOCUS_CATEGORIES;
 		FinishMenu(MENU_SIGN_OUT);
-		return;
-	}
-	if ((pressed & XINPUT_GAMEPAD_A) && row == ROW_CONNECT) {
-		SaveSettings();
-		connectRow = 0;
-		focus = FOCUS_CONNECT;
 		return;
 	}
 	// The menu comes back on this row with the result in its note
@@ -2171,21 +2954,6 @@ void HomeInput(WORD pressed) {
 }
 
 void BrowseInput(WORD pressed) {
-	if (focus == FOCUS_CONNECT) {
-		if (pressed & XINPUT_GAMEPAD_DPAD_UP)
-			connectRow = (connectRow + CONNECT_COUNT - 1) % CONNECT_COUNT;
-		if (pressed & XINPUT_GAMEPAD_DPAD_DOWN)
-			connectRow = (connectRow + 1) % CONNECT_COUNT;
-		if (pressed & XINPUT_GAMEPAD_A) {
-			// Back on the Connect account row afterwards, with what happened in its note
-			focus = FOCUS_ROWS;
-			menuResult.store = CONNECT_STORES[connectRow];
-			FinishMenu(MENU_CONNECT);
-		} else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) {
-			focus = FOCUS_ROWS;
-		}
-		return;
-	}
 	if (focus == FOCUS_UPDATE) {
 		if (pressed & (XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT))
 			updateRow ^= 1;
@@ -2434,11 +3202,16 @@ void UiFrame() {
 	// Textures written now were last drawn two frames ago, wait until the GPU is done with them
 	device->BlockUntilIdle();
 	ImagesFrame();
-	bool video = UploadVideo();
-	if (video && g_streaming && !videoSince)
-		videoSince = now ? now : 1;
-	if (!g_streaming)
+	bool video = false;
+	if (g_streaming) {
+		video = UploadVideo();
+		if (video && !videoSince)
+			videoSince = now ? now : 1;
+	} else {
 		videoSince = 0;
+		videoSet = -1;
+		videoNumber = 0;
+	}
 
 	device->Clear(0, nullptr, D3DCLEAR_TARGET, video ? 0xFF000000 : BG, 1.0f, 0);
 	if (video) {
@@ -2459,17 +3232,18 @@ void UiFrame() {
 	}
 
 	Draw::Begin(backWidth, backHeight);
-	if (video && g_streaming) {
+	if (video) {
 		OverlayView view = OverlayGetView();
 		DrawMenu(view);
 		if (view.keyboard)
 			DrawKeyboard(view);
 		DrawExitConfirm(view);
+		DrawBackHoldHint(view);
 		if (CursorHint(view))
 			DrawCursorHint();
 		if (StartTip(view))
 			DrawStartTip();
-	} else if (!video) {
+	} else {
 		if (menuActive) {
 			if (focus == FOCUS_DETAIL)
 				DrawDetail();
@@ -2479,6 +3253,7 @@ void UiFrame() {
 			char statusCopy[320], urlCopy[200], codeCopy[32];
 			std::vector<std::string> loginsCopy;
 			int choiceCopy, recommendedCopy;
+			bool picking;
 			EnterCriticalSection(&stateLock);
 			strcpy(statusCopy, status);
 			strcpy(urlCopy, codeUrl);
@@ -2486,20 +3261,10 @@ void UiFrame() {
 			loginsCopy = providerNames;
 			choiceCopy = providerChoice;
 			recommendedCopy = providerRecommended;
-			LeaveCriticalSection(&stateLock);
-			std::string store, url, line;
-			EnterCriticalSection(&stateLock);
-			store = linkStore;
-			url = linkUrl;
-			line = linkLine;
-			LeaveCriticalSection(&stateLock);
-			EnterCriticalSection(&stateLock);
-			bool picking = pickingProvider;
+			picking = pickingProvider;
 			LeaveCriticalSection(&stateLock);
 			if (picking)
 				DrawProviderPicker(loginsCopy, choiceCopy, recommendedCopy);
-			else if (!url.empty())
-				DrawLink(store, url, line);
 			else if (codeCopy[0])
 				DrawSignIn(urlCopy, codeCopy, statusCopy, loginsCopy, choiceCopy, recommendedCopy);
 			else
@@ -2563,33 +3328,43 @@ void UiSetServers(const std::string& provider, const std::vector<std::string>& n
 	EnterCriticalSection(&stateLock);
 	serversOf = provider;
 	servers = names;
+	serverRegions.clear();
+	for (size_t i = 0; i < names.size(); i++) {
+		ServerRegionInfo info;
+		info.name = names[i];
+		info.latencyMs = -1;
+		serverRegions.push_back(info);
+	}
+	serverPingFn = nullptr;
+	serverPingContext = nullptr;
+	serverPingGen++;
+	serverPingMs = -1;
+	serverPingState = PING_IDLE;
+	serverPingTarget.clear();
 	LeaveCriticalSection(&stateLock);
 }
 
-void UiSetLinkedStores(const std::vector<std::string>& stores) {
+void UiSetServerRegions(const std::string& provider, const std::vector<ServerRegionInfo>& regions,
+	ServerPingCallback pingFn, void* pingContext) {
 	EnterCriticalSection(&stateLock);
-	linkedStores = stores;
+	serversOf = provider;
+	serverRegions = regions;
+	servers.clear();
+	for (size_t i = 0; i < regions.size(); i++)
+		servers.push_back(regions[i].name);
+	serverPingFn = pingFn;
+	serverPingContext = pingContext;
+	serverPingGen++;
+	serverPingTarget.clear();
+	int best = CachedRegionLatencyLocked(std::string());
+	if (best >= 0) {
+		serverPingMs = best;
+		serverPingState = PING_OK;
+	} else {
+		serverPingMs = -1;
+		serverPingState = PING_IDLE;
+	}
 	LeaveCriticalSection(&stateLock);
-}
-
-void UiSetConnectNote(const std::string& note) {
-	EnterCriticalSection(&stateLock);
-	connectNote = note;
-	LeaveCriticalSection(&stateLock);
-}
-
-void UiShowLink(const std::string& storeName, const std::string& url, const std::string& line) {
-	EnterCriticalSection(&stateLock);
-	if (linkUrl.empty())
-		linkCancelled = false;
-	linkStore = storeName;
-	linkUrl = url;
-	linkLine = line;
-	LeaveCriticalSection(&stateLock);
-}
-
-bool UiLinkCancelled() {
-	return linkCancelled;
 }
 
 void UiSetSyncNote(const std::string& note) {
@@ -2750,12 +3525,6 @@ void UiInput(const XINPUT_GAMEPAD& pad) {
 		} else if (code[0] && count > 1 && (pressed & XINPUT_GAMEPAD_B)) {
 			codeBack = true;
 		}
-		LeaveCriticalSection(&stateLock);
-	}
-	if (!menuActive && (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK))) {
-		EnterCriticalSection(&stateLock);
-		if (!linkUrl.empty())
-			linkCancelled = true;
 		LeaveCriticalSection(&stateLock);
 	}
 	if (!menuActive || !pressed)

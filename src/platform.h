@@ -32,7 +32,7 @@ bool WriteFileString(const char* path, const std::string& text);
 
 // Set by the main thread when the user asks to quit, the worker finishes what it's doing first
 extern volatile bool g_quitRequested;
-// Set by the worker while a stream runs: Back belongs to the game then, Back+Start quits
+// Set by the worker while a stream runs: hold Back (1.5 s) opens the menu, L3+R3 toggles mouse mode (hold 3 s quits)
 extern volatile bool g_streaming;
 // Set by the worker when it's done with a game: the app restarts itself into the game list instead of quitting
 extern volatile bool g_relaunch;

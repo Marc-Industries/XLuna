@@ -18,7 +18,8 @@ namespace {
 
 const char AUTH_MAGIC[4] = { 'X', 'L', 'N', 'A' };
 const unsigned char AUTH_VERSION = 1;
-const unsigned char AUTH_RESERVED = 0;
+const unsigned char AUTH_SCHEME_OBF_CONSOLE = 0;  // XeKeysObfuscate with ObfKey = 1
+const unsigned char AUTH_SCHEME_OBF_ROAM = 1;     // XeKeysObfuscate with ObfKey = 0
 
 const size_t HEADER_LEN = 8;
 const size_t AES_KEY_LEN = 32;
@@ -30,6 +31,7 @@ const size_t MAX_PLAINTEXT_LEN = 256 * 1024;
 const size_t MAX_BLOB_LEN = HEADER_LEN + MAX_WRAPPED_KEY_LEN + NONCE_LEN + CIPHER_LEN_BYTES + MAX_PLAINTEXT_LEN + TAG_LEN;
 
 #ifdef _XBOX
+const DWORD XBOX_OBF_KEY_ROAM = 0;
 const DWORD XBOX_OBF_KEY_CONSOLE = 1;
 const char* AUTH_PATH = "game:\\luna_auth.bin";
 const char* AUTH_TEMP_PATH = "game:\\luna_auth.bin.tmp";
@@ -82,16 +84,13 @@ void AppendMember(std::string& out, const char* key, const std::string& value, b
 }
 
 #ifdef _XBOX
-bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
+bool TryXboxWrapWithKey(DWORD obfKey, const unsigned char* key, size_t keyLen,
 	unsigned char* out, size_t outCap, size_t& outLen) {
-	(void)context;
-	if (!key || keyLen != AES_KEY_LEN || !out || outCap < 128)
-		return false;
-
 	DWORD wrappedLen = (DWORD)outCap;
-	if (!XeKeysObfuscate(XBOX_OBF_KEY_CONSOLE, key, (DWORD)keyLen, out, &wrappedLen))
-		return false;
-	if (wrappedLen == 0 || wrappedLen > outCap) {
+	BOOL ok = XeKeysObfuscate(obfKey, key, (DWORD)keyLen, out, &wrappedLen);
+	if (!ok || wrappedLen == 0 || wrappedLen > outCap) {
+		Log("Luna auth: XeKeysObfuscate(key=%u) failed (ok=%d len=%u err=%u)",
+			(unsigned)obfKey, (int)ok, (unsigned)wrappedLen, (unsigned)GetLastError());
 		WipeMemory(out, outCap);
 		return false;
 	}
@@ -99,10 +98,12 @@ bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
 	// Verify round-trip unwrap before trusting the wrapped key on disk.
 	unsigned char check[128];
 	DWORD checkLen = sizeof(check);
-	BOOL ok = XeKeysUnObfuscate(XBOX_OBF_KEY_CONSOLE, out, wrappedLen, check, &checkLen);
-	bool valid = ok && checkLen == keyLen && memcmp(check, key, keyLen) == 0;
+	BOOL unOk = XeKeysUnObfuscate(obfKey, out, wrappedLen, check, &checkLen);
+	bool valid = unOk && checkLen == keyLen && memcmp(check, key, keyLen) == 0;
 	WipeMemory(check, sizeof(check));
 	if (!valid) {
+		Log("Luna auth: XeKeysUnObfuscate round-trip failed (key=%u ok=%d len=%u err=%u)",
+			(unsigned)obfKey, (int)unOk, (unsigned)checkLen, (unsigned)GetLastError());
 		WipeMemory(out, wrappedLen);
 		return false;
 	}
@@ -111,27 +112,48 @@ bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
 	return true;
 }
 
+bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
+	unsigned char* out, size_t outCap, size_t& outLen) {
+	unsigned char* schemeOut = (unsigned char*)context;
+	if (!key || keyLen != AES_KEY_LEN || !out || outCap < 128)
+		return false;
+	if (TryXboxWrapWithKey(XBOX_OBF_KEY_CONSOLE, key, keyLen, out, outCap, outLen)) {
+		if (schemeOut) *schemeOut = AUTH_SCHEME_OBF_CONSOLE;
+		return true;
+	}
+	if (TryXboxWrapWithKey(XBOX_OBF_KEY_ROAM, key, keyLen, out, outCap, outLen)) {
+		if (schemeOut) *schemeOut = AUTH_SCHEME_OBF_ROAM;
+		Log("Luna auth: using roaming XeKeysObfuscate fallback");
+		return true;
+	}
+	return false;
+}
+
 bool XboxUnwrapKey(void* context, const unsigned char* wrapped, size_t wrappedLen,
 	unsigned char* out, size_t outCap, size_t& outLen) {
-	(void)context;
+	unsigned char* schemePtr = (unsigned char*)context;
+	DWORD obfKey = (schemePtr && *schemePtr == AUTH_SCHEME_OBF_ROAM) ? XBOX_OBF_KEY_ROAM : XBOX_OBF_KEY_CONSOLE;
 	if (!wrapped || wrappedLen == 0 || !out || outCap < AES_KEY_LEN)
 		return false;
 
 	unsigned char temp[128];
 	DWORD tempLen = sizeof(temp);
-	BOOL ok = XeKeysUnObfuscate(XBOX_OBF_KEY_CONSOLE, wrapped, (DWORD)wrappedLen, temp, &tempLen);
+	BOOL ok = XeKeysUnObfuscate(obfKey, wrapped, (DWORD)wrappedLen, temp, &tempLen);
 	bool valid = ok && tempLen == AES_KEY_LEN && tempLen <= outCap;
 	if (valid) {
 		memcpy(out, temp, tempLen);
 		outLen = (size_t)tempLen;
+	} else {
+		Log("Luna auth: XeKeysUnObfuscate(key=%u) failed (ok=%d len=%u err=%u)",
+			(unsigned)obfKey, (int)ok, (unsigned)tempLen, (unsigned)GetLastError());
 	}
 	WipeMemory(temp, sizeof(temp));
 	return valid;
 }
 
-LunaKeyWrapper MakeXboxKeyWrapper() {
+LunaKeyWrapper MakeXboxKeyWrapper(unsigned char* schemeSlot) {
 	LunaKeyWrapper wrapper;
-	wrapper.context = NULL;
+	wrapper.context = schemeSlot;
 	wrapper.wrap = XboxWrapKey;
 	wrapper.unwrap = XboxUnwrapKey;
 	return wrapper;
@@ -255,6 +277,11 @@ bool LunaSealAccount(const LunaAccount& account, const LunaKeyWrapper& wrapper,
 		return false;
 	}
 
+	unsigned char scheme = AUTH_SCHEME_OBF_CONSOLE;
+#ifdef _XBOX
+	if (wrapper.context)
+		scheme = *(const unsigned char*)wrapper.context;
+#endif
 	std::string aad;
 	aad.resize(HEADER_LEN + wrappedLen);
 	aad[0] = AUTH_MAGIC[0];
@@ -262,7 +289,7 @@ bool LunaSealAccount(const LunaAccount& account, const LunaKeyWrapper& wrapper,
 	aad[2] = AUTH_MAGIC[2];
 	aad[3] = AUTH_MAGIC[3];
 	aad[4] = (char)AUTH_VERSION;
-	aad[5] = (char)AUTH_RESERVED;
+	aad[5] = (char)scheme;
 	WriteBE16((unsigned char*)&aad[6], (uint16_t)wrappedLen);
 	memcpy(&aad[HEADER_LEN], wrapped, wrappedLen);
 
@@ -330,10 +357,14 @@ bool LunaOpenAccount(const std::string& blob, const LunaKeyWrapper& wrapper,
 		error = "unsupported auth version";
 		return false;
 	}
-	if (data[5] != AUTH_RESERVED) {
+	if (data[5] != AUTH_SCHEME_OBF_CONSOLE && data[5] != AUTH_SCHEME_OBF_ROAM) {
 		error = "invalid auth header";
 		return false;
 	}
+#ifdef _XBOX
+	if (wrapper.context)
+		*(unsigned char*)wrapper.context = data[5];
+#endif
 
 	size_t wrappedLen = (size_t)ReadBE16(data + 6);
 	if (wrappedLen == 0 || wrappedLen > MAX_WRAPPED_KEY_LEN) {
@@ -420,36 +451,55 @@ bool LunaSaveAccount(const LunaAccount& account, std::string& error) {
 	RandomBytes(nonce, sizeof(nonce));
 
 	std::string blob;
-	LunaKeyWrapper wrapper = MakeXboxKeyWrapper();
+	unsigned char scheme = AUTH_SCHEME_OBF_CONSOLE;
+	LunaKeyWrapper wrapper = MakeXboxKeyWrapper(&scheme);
 	bool sealed = LunaSealAccount(account, wrapper, aesKey, nonce, blob, error);
 	WipeMemory(aesKey, sizeof(aesKey));
 	WipeMemory(nonce, sizeof(nonce));
 	if (!sealed) {
-		Log("Luna auth: failed to encrypt session");
+		Log("Luna auth: failed to encrypt session (%s)", error.c_str());
 		return false;
 	}
 
 	if (!WriteFileString(AUTH_TEMP_PATH, blob)) {
+		DWORD err = GetLastError();
 		DeleteFileA(AUTH_TEMP_PATH);
-		error = "failed to write encrypted session";
-		Log("Luna auth: failed to write encrypted session");
-		return false;
+		// Fallback to direct write if temp creation failed on game: drive
+		if (!WriteFileString(AUTH_PATH, blob)) {
+			DWORD err2 = GetLastError();
+			error = "failed to write encrypted session";
+			Log("Luna auth: failed to write encrypted session (tmp err=%u, direct err=%u)",
+				(unsigned)err, (unsigned)err2);
+			return false;
+		}
+		Log("Luna auth: saved encrypted session (direct write, %u bytes, scheme=%u)",
+			(unsigned)blob.size(), (unsigned)scheme);
+		return true;
 	}
 	if (GetFileAttributesA(AUTH_PATH) != (DWORD)-1) {
+		SetFileAttributesA(AUTH_PATH, FILE_ATTRIBUTE_NORMAL);
 		if (!DeleteFileA(AUTH_PATH)) {
-			DeleteFileA(AUTH_TEMP_PATH);
-			error = "failed to replace encrypted session";
-			Log("Luna auth: failed to replace encrypted session");
-			return false;
+			DWORD delErr = GetLastError();
+			Log("Luna auth: warning, could not remove old session file (err=%u)", (unsigned)delErr);
 		}
 	}
 	if (!MoveFileA(AUTH_TEMP_PATH, AUTH_PATH)) {
+		DWORD moveErr = GetLastError();
+		if (!WriteFileString(AUTH_PATH, blob)) {
+			DWORD writeErr = GetLastError();
+			DeleteFileA(AUTH_TEMP_PATH);
+			error = "failed to finalize encrypted session";
+			Log("Luna auth: failed to finalize session (move err=%u, direct err=%u)",
+				(unsigned)moveErr, (unsigned)writeErr);
+			return false;
+		}
 		DeleteFileA(AUTH_TEMP_PATH);
-		error = "failed to finalize encrypted session";
-		Log("Luna auth: failed to finalize encrypted session");
-		return false;
+		Log("Luna auth: saved encrypted session (direct fallback, %u bytes, scheme=%u)",
+			(unsigned)blob.size(), (unsigned)scheme);
+		return true;
 	}
-	Log("Luna auth: saved encrypted session");
+	Log("Luna auth: saved encrypted session (%u bytes, scheme=%u)",
+		(unsigned)blob.size(), (unsigned)scheme);
 	return true;
 #else
 	(void)account;
@@ -483,12 +533,15 @@ bool LunaLoadAccount(LunaAccount& account, std::string& error) {
 		return false;
 	}
 
-	LunaKeyWrapper wrapper = MakeXboxKeyWrapper();
+	unsigned char scheme = AUTH_SCHEME_OBF_CONSOLE;
+	LunaKeyWrapper wrapper = MakeXboxKeyWrapper(&scheme);
 	if (!LunaOpenAccount(blob, wrapper, account, error)) {
-		Log("Luna auth: failed to decrypt saved session");
+		Log("Luna auth: failed to decrypt saved session (%s, size=%u)", error.c_str(), (unsigned)blob.size());
 		return false;
 	}
-	Log("Luna auth: loaded encrypted session");
+	Log("Luna auth: loaded encrypted session (%u bytes, scheme=%u, cookies=%u, hasRefresh=%d)",
+		(unsigned)blob.size(), (unsigned)scheme, (unsigned)account.cookies.size(),
+		account.refreshToken.empty() ? 0 : 1);
 	return true;
 #else
 	(void)account;

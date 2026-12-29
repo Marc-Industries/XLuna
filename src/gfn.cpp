@@ -707,93 +707,15 @@ std::vector<LinkedStore> ShowLinkedStores(const std::string& jwt) {
 	std::vector<std::string> names;
 	for (size_t i = 0; i < stores.size(); i++)
 		names.push_back(stores[i].store);
-	UiSetLinkedStores(names);
+	(void)names;
 	return stores;
 }
 
-// Connect account: the store's sign-in page as a QR code, then GeForce NOW is asked every few seconds whether the
-// store is linked. Then its library is synced and the game list loaded again. Returns the note for the Settings row.
+// Connect account UI removed (Luna backend does not use GFN store linking).
 std::string ConnectStore(const std::string& jwt, const std::string& vpcId, const std::string& store,
 	std::vector<Game>& library) {
-	std::string name = UiStoreName(store);
-	UiSetStatus(("Getting the " + name + " sign-in page").c_str());
-	std::string url, error;
-	// GeForce NOW only takes these local addresses to send the browser to when it's done (OpenNOW's callback ports).
-	// The phone can't open them and shows an error page, but the link is made before it goes there.
-	static const char* const ports[] = { "2259", "6460", "7119", "8870", "9096" };
-	bool got = false;
-	for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]) && !got; i++) {
-		error.clear();
-		got = CatalogLinkUrl(jwt, store, std::string("http://localhost:") + ports[i] + "/", url, error);
-		if (!got)
-			Log("Connect: no sign-in page for %s returning to port %s: %s", store.c_str(), ports[i], error.c_str());
-	}
-	if (!got)
-		return "GeForce NOW didn't give a " + name + " sign-in page. Try again in a moment.";
-	size_t hostEnd = url.find('/', url.find("://") == std::string::npos ? 0 : url.find("://") + 3);
-	Log("Connect: %s sign-in page on %s, %u characters", store.c_str(), url.substr(0, hostEnd).c_str(),
-		(unsigned int)url.size());
-	// Linked already: done once another account (or the same one again, which changes nothing we can see) is linked
-	bool wasLinked = false;
-	std::string oldUser;
-	std::vector<LinkedStore> current;
-	error.clear();
-	if (CatalogLinkedStores(jwt, current, error))
-		for (size_t i = 0; i < current.size(); i++)
-			if (current[i].store == store) {
-				wasLinked = true;
-				oldUser = current[i].user;
-			}
-	// Five minutes to sign in, then it gives up
-	DWORD start = Ms();
-	bool linked = false;
-	UiShowLink(name, url, wasLinked ? name + " is already connected. Sign in to connect another account, or press B "
-		"to keep this one." : "Waiting for you to sign in");
-	while (!linked && !UiLinkCancelled() && !g_quitRequested && Ms() - start < 300000) {
-		for (int i = 0; i < 30 && !UiLinkCancelled(); i++)
-			Sleep(100);
-		std::vector<LinkedStore> stores;
-		error.clear();
-		if (!CatalogLinkedStores(jwt, stores, error))
-			continue;
-		for (size_t i = 0; i < stores.size(); i++)
-			linked = linked || (stores[i].store == store && (!wasLinked || stores[i].user != oldUser));
-	}
-	bool cancelled = UiLinkCancelled();
-	UiShowLink(std::string(), std::string(), std::string());
-	if (!linked) {
-		Log("Connect: %s %s", store.c_str(), cancelled ? "cancelled" : "not linked after five minutes");
-		if (wasLinked)
-			return name + " is still connected to the same account.";
-		return cancelled ? name + " wasn't connected." : name + " wasn't connected within five minutes. Try again.";
-	}
-	Log("Connect: %s linked", store.c_str());
-	ShowLinkedStores(jwt);
-	// Its games: a sync where the store has one, then the library again
-	if (store != "EPIC") {
-		error.clear();
-		UiSetStatus(("Syncing " + name).c_str());
-		if (!CatalogSyncStore(jwt, store, error))
-			Log("Connect: %s sync refused: %s", store.c_str(), error.c_str());
-		else
-			Sleep(5000);
-	}
-	UiSetStatus("Loading your games");
-	std::vector<Game> fresh;
-	error.clear();
-	size_t had = library.size();
-	if (CatalogFetch(jwt, vpcId, true, 2000, fresh, error))
-		library.swap(fresh);
-	char count[160];
-	_snprintf(count, sizeof(count), " Your library has %u games (%u before).", (unsigned int)library.size(),
-		(unsigned int)had);
-	count[sizeof(count) - 1] = 0;
-	// Nothing new: still importing, or the store's games are private (then only a new link after fixing that helps)
-	if (library.size() <= had)
-		return name + " is connected." + count + " No new games came in yet: use Sync library in a few minutes. Still "
-			"none? Check your " + name + " privacy settings" + (store == "STEAM" ? " (Game details Public)" : "") +
-			", then connect it again.";
-	return name + " is connected." + count + " If some are missing, use Sync library in a few minutes.";
+	(void)jwt; (void)vpcId; (void)store; (void)library;
+	return "Connect account is not available.";
 }
 
 // "Steam, Xbox and Ubisoft"
@@ -1522,10 +1444,6 @@ void GfnRun() {
 		choice = UiChooseGame(&library, &all, allLoaded);
 		if (choice.action == MENU_SYNC) {
 			UiSetSyncNote(SyncLibrary(jwt, vpcId, library));
-			continue;
-		}
-		if (choice.action == MENU_CONNECT) {
-			UiSetConnectNote(ConnectStore(jwt, vpcId, choice.store, library));
 			continue;
 		}
 		if (choice.action != MENU_LOAD_ALL)

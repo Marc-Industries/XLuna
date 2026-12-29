@@ -425,7 +425,10 @@ void ParseCookieArray(const Json* arr, const std::string& fallbackDomain, std::v
 	}
 }
 
-bool RefreshCookies(const LunaAccount& account, std::vector<LunaCookie>& outCookies, std::string& error) {
+bool RefreshCookies(const LunaAccount& account, std::vector<LunaCookie>& outCookies, std::string& error,
+	int* outHttpStatus = nullptr) {
+	if (outHttpStatus)
+		*outHttpStatus = 0;
 	if (account.refreshToken.empty()) {
 		error = "missing refresh token";
 		return false;
@@ -449,6 +452,8 @@ bool RefreshCookies(const LunaAccount& account, std::vector<LunaCookie>& outCook
 		error = "cookie exchange failed: " + httpError;
 		return false;
 	}
+	if (outHttpStatus)
+		*outHttpStatus = response.status;
 	if (response.status != 200) {
 		error = "cookie exchange HTTP " + FormatInt(response.status);
 		return false;
@@ -1135,7 +1140,8 @@ LunaMarket LunaDefaultMarket() {
 
 LunaMarket LunaFindMarket(const std::string& code) {
 	for (size_t i = 0; i < MARKET_COUNT; i++) {
-		if (code == MARKET_TABLE[i].code)
+		if (_stricmp(code.c_str(), MARKET_TABLE[i].code) == 0 ||
+			_stricmp(code.c_str(), MARKET_TABLE[i].country) == 0)
 			return MarketFromEntry(MARKET_TABLE[i]);
 	}
 	return LunaDefaultMarket();
@@ -1670,9 +1676,19 @@ bool LunaDeviceLogin(LunaAccount& account) {
 }
 
 bool LunaSignIn(LunaAccount& account, std::string& error) {
+	return LunaSignIn(account, error, nullptr);
+}
+
+bool LunaSignIn(LunaAccount& account, std::string& error, bool* authRejected) {
+	if (authRejected)
+		*authRejected = false;
 	EnsureMarketDefaults(account.market);
 	if (account.cookies.empty()) {
-		if (!RefreshCookies(account, account.cookies, error)) {
+		int exchangeStatus = 0;
+		if (!RefreshCookies(account, account.cookies, error, &exchangeStatus)) {
+			if (authRejected && (account.refreshToken.empty() ||
+				exchangeStatus == 400 || exchangeStatus == 401 || exchangeStatus == 403))
+				*authRejected = true;
 			if (error.empty())
 				error = "no Amazon cookies available";
 			return false;
@@ -1683,10 +1699,12 @@ bool LunaSignIn(LunaAccount& account, std::string& error) {
 	std::string tokenUrl = account.market.origin + "/token";
 	std::string tokenHost = HostOf(tokenUrl);
 	bool gotToken = false;
+	bool tokenAuthRejected = false;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		std::string cookieHeader = LunaCookieHeader(account.cookies, tokenHost);
 		if (cookieHeader.empty()) {
 			error = "no Amazon cookies for " + tokenHost;
+			tokenAuthRejected = true;
 		} else {
 			std::vector<std::string> headers;
 			headers.push_back("User-Agent: " + std::string(BROWSER_UA));
@@ -1707,8 +1725,12 @@ bool LunaSignIn(LunaAccount& account, std::string& error) {
 					break;
 				}
 				error = invalidReason.empty() ? "session token invalid" : ("session token invalid: " + invalidReason);
+				tokenAuthRejected = true;
+				Log("Luna auth: /token returned invalid session (%s), attempt %d", error.c_str(), attempt + 1);
 			} else if (response.status == 401 || response.status == 403) {
 				error = "Amazon session rejected (HTTP " + FormatInt(response.status) + ")";
+				tokenAuthRejected = true;
+				Log("Luna auth: /token HTTP %d, attempt %d", response.status, attempt + 1);
 			} else {
 				error = "/token HTTP " + FormatInt(response.status);
 				return false;
@@ -1716,14 +1738,24 @@ bool LunaSignIn(LunaAccount& account, std::string& error) {
 		}
 		if (attempt == 0 && !account.refreshToken.empty()) {
 			std::string exchangeError;
-			if (RefreshCookies(account, account.cookies, exchangeError))
+			int exchangeStatus = 0;
+			if (RefreshCookies(account, account.cookies, exchangeError, &exchangeStatus)) {
+				Log("Luna auth: refreshed cookies via refresh_token (%u cookies)", (unsigned)account.cookies.size());
+				tokenAuthRejected = false;
 				continue;
+			}
+			Log("Luna auth: cookie refresh failed (%s, HTTP %d)", exchangeError.c_str(), exchangeStatus);
 			error = exchangeError;
+			if (exchangeStatus != 400 && exchangeStatus != 401 && exchangeStatus != 403)
+				tokenAuthRejected = false;
 		}
 		break;
 	}
-	if (!gotToken)
+	if (!gotToken) {
+		if (authRejected && tokenAuthRejected)
+			*authRejected = true;
 		return false;
+	}
 
 	// getAppConfig with NA/EU proxy fallback.
 	std::string primaryProxy = account.market.proxy;
@@ -1949,24 +1981,34 @@ bool LunaFetchGameDetail(const LunaAccount& account, LunaGame& game, std::string
 	return false;
 }
 
-std::vector<LunaRegion> LunaMeasureRegions(const LunaAccount& account) {
-	std::vector<LunaRegion> regions = account.regions;
+int LunaPingRegion(const std::string& origin, const LunaRegion& region) {
+	if (region.endpointUrl.empty())
+		return -1;
 	std::vector<std::string> headers;
 	headers.push_back("User-Agent: " + std::string(BROWSER_UA));
-	headers.push_back("Origin: " + account.market.origin);
+	if (!origin.empty())
+		headers.push_back("Origin: " + origin);
+	uint64_t nowMs = UnixTime() * 1000ULL;
+	std::string url = region.endpointUrl + "?timestamp=" + FormatUint64(nowMs);
+	DWORD started = Ms();
+	HttpResponse response;
+	std::string httpError;
+	if (!HttpRequest("GET", url, headers, "", nullptr, response, httpError))
+		return -1;
+	int elapsed = (int)(Ms() - started);
+	return response.status == 200 ? elapsed : -1;
+}
+
+std::vector<LunaRegion> LunaMeasureRegions(const LunaAccount& account) {
+	std::vector<LunaRegion> regions = account.regions;
 
 	for (size_t i = 0; i < regions.size() && !g_quitRequested; i++) {
 		int best = -1;
 		for (int attempt = 0; attempt < 2 && !g_quitRequested; attempt++) {
-			uint64_t nowMs = UnixTime() * 1000ULL;
-			std::string url = regions[i].endpointUrl + "?timestamp=" + FormatUint64(nowMs);
-			DWORD started = Ms();
-			HttpResponse response;
-			std::string httpError;
-			if (!HttpRequest("GET", url, headers, "", nullptr, response, httpError))
+			int elapsed = LunaPingRegion(account.market.origin, regions[i]);
+			if (elapsed < 0)
 				break;
-			int elapsed = (int)(Ms() - started);
-			if (response.status == 200 && (best < 0 || elapsed < best))
+			if (best < 0 || elapsed < best)
 				best = elapsed;
 		}
 		regions[i].latencyMs = best;

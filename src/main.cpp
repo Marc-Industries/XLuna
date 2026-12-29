@@ -77,8 +77,8 @@ void __cdecl main() {
 				havePad = true;
 			}
 			WORD buttons = state.Gamepad.wButtons;
-			// During a stream Back+Start toggles the cursor mode in the worker.
-			// The long-hold quit path remains available only outside cursor mode.
+			// During a stream, holding Back (1.5 s) opens the XLuna menu (overlay.cpp),
+			// while L3+R3 toggles mouse mode (luna.cpp). Holding L3+R3 for 3 s outside mouse mode force-quits.
 			bool combo = (buttons & XINPUT_GAMEPAD_LEFT_THUMB) && (buttons & XINPUT_GAMEPAD_RIGHT_THUMB);
 			if (combo)
 				comboHeld = true;

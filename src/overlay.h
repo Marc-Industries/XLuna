@@ -4,7 +4,8 @@
 #include <string>
 
 // What the controller does during a stream: the game's gamepad (the default), a mouse cursor, or an on-screen
-// keyboard. Back + Start opens a menu over the stream to switch between them, leave the game running or exit it.
+// keyboard. Hold Back (1.5 s) opens a menu over the stream to switch between them, leave the game running or exit it.
+// L3 + R3 toggles direct mouse cursor mode (handled in luna.cpp).
 
 // Sends one input packet, returns false if it couldn't
 typedef bool (*InputSend)(void* context, const std::string& packet);
@@ -33,15 +34,16 @@ const int KEYBOARD_ROWS = 6, KEYBOARD_COLUMNS = 12;
 const int KEYBOARD_SPECIAL_ROW = 4;    // Shift, Space, Enter, arrows...; Insert, End, Page Up/Down and F keys below it
 const int MENU_ROWS = 5;    // back to game, mouse, keyboard, leave game running, exit game
 struct OverlayView {
-	bool menu;              // the Back + Start menu is open
+	bool menu;              // the hold-Back menu is open
 	int menuRow;
-	bool cursor;            // the controller is a mouse (the pointer is GeForce NOW's own, in the video)
+	bool cursor;            // the controller is a mouse
 	DWORD cursorOnAt;       // when cursor mode was turned on, for showing its controls for a moment
 	bool keyboard;          // the on-screen keyboard is open
 	int keyRow, keyColumn;
 	bool shift, ctrl, alt;  // one-shot modifiers for the next key
 	bool confirmExit;       // the "Exit game?" question is open
 	int confirmRow;         // 0 keep playing, 1 exit
+	float backHoldProgress; // 0..1 visual progress while Back is held to open/close the menu
 };
 OverlayView OverlayGetView();
 // The label of a keyboard key as drawn, with Shift applied to letters and symbols

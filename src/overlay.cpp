@@ -32,13 +32,14 @@ const float CURSOR_SPEED = 1400.0f;    // mouse counts a second at full deflecti
 const float FINE_SPEED = 300.0f;       // right stick, for small adjustments
 const SHORT MENU_STICK = 16000;
 const DWORD REPEAT_DELAY_MS = 400, REPEAT_MS = 90;
+const DWORD MENU_HOLD_MS = 1500;       // hold Back to open/close the in-game menu
+const DWORD BACK_HINT_DELAY_MS = 250;  // avoid flashing progress on quick Back taps
 
 CRITICAL_SECTION lock;
 bool lockReady;
 OverlayView view;
-DWORD leftThumbDownAt = 0;
-DWORD rightThumbDownAt = 0;
-bool menuToggled = false;
+DWORD backHoldStart = 0;
+bool backHoldLatched = false;
 
 // Network thread only
 int width = 960, height = 544;
@@ -204,6 +205,8 @@ void OverlayReset(int streamWidth, int streamHeight) {
 	width = streamWidth;
 	height = streamHeight;
 	last = swallow = arrowsDown = 0;
+	backHoldStart = 0;
+	backHoldLatched = false;
 	pendingX = pendingY = 0;
 	memset(mouseDown, 0, sizeof(mouseDown));
 	lastMove = Ms();
@@ -223,6 +226,7 @@ void OverlaySetCursorModeWithSink(bool enabled, const OverlayInputSink& sink) {
 	v.confirmExit = false;
 	v.cursor = enabled;
 	v.cursorOnAt = Ms();
+	v.backHoldProgress = 0.0f;
 	last = 0;
 	swallow = 0;
 	EnterCriticalSection(&lock);
@@ -274,12 +278,26 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	}
 	last = buttons;
 	swallow &= pad.wButtons;
-	bool l3Now = (pad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
-	bool r3Now = (pad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
-
-	bool comboHeld = (l3Now && r3Now);
-	bool menuTogglePressed = comboHeld && !menuToggled;
-	menuToggled = comboHeld;
+	bool backNow = (pad.wButtons & XINPUT_GAMEPAD_BACK) != 0;
+	bool menuTogglePressed = false;
+	if (backNow) {
+		if (!backHoldStart)
+			backHoldStart = now;
+		if (!backHoldLatched && now - backHoldStart >= MENU_HOLD_MS) {
+			menuTogglePressed = true;
+			backHoldLatched = true;
+		}
+	} else {
+		backHoldStart = 0;
+		backHoldLatched = false;
+	}
+	if (backNow && !backHoldLatched && backHoldStart && now - backHoldStart >= BACK_HINT_DELAY_MS) {
+		v.backHoldProgress = (float)(now - backHoldStart - BACK_HINT_DELAY_MS) / (float)(MENU_HOLD_MS - BACK_HINT_DELAY_MS);
+		if (v.backHoldProgress > 1.0f)
+			v.backHoldProgress = 1.0f;
+	} else {
+		v.backHoldProgress = 0.0f;
+	}
 	bool wasGamepad = !v.menu && !v.cursor && !v.keyboard && !v.confirmExit;
 
 	if (menuTogglePressed) {
@@ -287,6 +305,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 		v.menu = !v.menu && !v.confirmExit;
 		v.menuRow = 0;
 		v.confirmExit = false;
+		v.backHoldProgress = 0.0f;
 		swallow = pad.wButtons;
 	} else if (v.confirmExit) {
 		// "Exit game?": Keep playing or Exit game
@@ -299,7 +318,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 			}
 			v.confirmExit = false;
 			swallow = pad.wButtons;
-		} else if (pressed & XINPUT_GAMEPAD_B) {
+		} else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) {
 			v.confirmExit = false;
 			swallow = pad.wButtons;
 		}
@@ -329,7 +348,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 			}
 			v.menu = false;
 			swallow = pad.wButtons;
-		} else if (pressed & XINPUT_GAMEPAD_B) {
+		} else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) {
 			v.menu = false;
 			swallow = pad.wButtons;
 		}
@@ -389,7 +408,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	memset(&toGame, 0, sizeof(toGame));
 	if (!v.menu && !v.cursor && !v.keyboard && !v.confirmExit && wasGamepad) {
 		toGame = pad;
-		toGame.wButtons &= ~(swallow & ~(XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK));
+		toGame.wButtons &= ~(swallow & ~XINPUT_GAMEPAD_START);
 	}
 
 	EnterCriticalSection(&lock);

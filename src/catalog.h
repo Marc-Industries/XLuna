@@ -25,6 +25,11 @@ struct Game {
 	std::string description;  // plain ASCII text, empty if the catalog has none
 	std::string genres;       // the catalog's genres in capitals, letters only, each followed by a space: "ACTION RPG ",
 	                          // and RTXENABLED for ray-traced games
+	std::string developer;    // developer name (from Luna or external metadata)
+	std::string publisher;    // publisher name (from Luna or external metadata)
+	int metacritic;           // Metacritic score 0-100, or -1 if unavailable
+
+	Game() : metacritic(-1) {}
 };
 
 // A store linked to the account (STEAM, XBOX, UPLAY...) and its last library sync, as GeForce NOW reports it
