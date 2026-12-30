@@ -28,12 +28,13 @@ void UiSetPlaying(const char* title);
 // The game list. The worker calls UiChooseGame and waits while the render thread runs the menu from controller input
 // (UiInput). The lists stay the worker's and unchanged while it waits.
 enum MenuAction {
-	MENU_PLAY,        // appId and title are set
-	MENU_LOAD_ALL,    // the All games tab was opened before that list was fetched
+	MENU_PLAY,           // appId and title are set
+	MENU_LOAD_ALL,       // the All games tab was opened before that list was fetched
 	MENU_SIGN_OUT,
-	MENU_UPDATE,      // the player confirmed installing the newer release (update.h)
-	MENU_SYNC,        // Settings, Sync library: the worker syncs the linked stores and comes back to the menu
-	MENU_BENCHMARK,   // run the decoder benchmark on game:\record.avc (developer option)
+	MENU_UPDATE,         // the player confirmed installing the newer release (update.h)
+	MENU_SYNC,           // Settings, Sync library: the worker syncs the linked stores and comes back to the menu
+	MENU_BENCHMARK,      // run the decoder benchmark on game:\record.avc (developer option)
+	MENU_SWITCH_PROFILE, // top-bar profile switcher requested
 	MENU_QUIT
 };
 struct MenuResult {
@@ -56,6 +57,16 @@ typedef int (*ServerPingCallback)(void* context, const std::string& regionName);
 void UiSetServers(const std::string& provider, const std::vector<std::string>& names);
 void UiSetServerRegions(const std::string& provider, const std::vector<ServerRegionInfo>& regions,
 	ServerPingCallback pingFn, void* pingContext);
+// Netflix-style profile selector & top-bar avatar state.
+struct ProfileChoice {
+	std::string id;
+	std::string name;
+	std::string avatarUrl;
+};
+void UiSetProfiles(const std::vector<ProfileChoice>& profiles, const std::string& selectedId);
+std::string UiPickProfile(const std::vector<ProfileChoice>& profiles, const std::string& selectedId);
+std::string UiCurrentProfileId();
+
 // The store's name as people know it (STEAM: Steam)
 std::string UiStoreName(const std::string& store);
 MenuResult UiChooseGame(const std::vector<Game>* library, const std::vector<Game>* all, bool allLoaded);

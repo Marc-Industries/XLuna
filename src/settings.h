@@ -34,8 +34,15 @@ struct Settings {
 	bool showFps;       // show fps in-game
 	bool checkUpdates;  // look for a newer release on GitHub at startup (updates still only install when chosen)
 	bool detailedLog;   // network, decoder and input stats in the log every 5 seconds while streaming
+	bool dbgFps;        // in-game overlay HUD: real FPS (default off)
+	bool dbgLatency;    // in-game overlay HUD: RTT / latency ms (default off)
+	bool dbgVideo;      // in-game overlay HUD: decode ms, resolution, bitrate, drops (default off)
+	bool dbgNetwork;    // in-game overlay HUD: packet loss, NACK, recovered, PLI (default off)
+	bool dbgAudio;      // in-game overlay HUD: audio decoded, underruns, drops (default off)
+	bool trailerPreviews; // automatically play trailer previews in the UI
 	bool useProxy;      // send GeForce NOW's API requests through proxy (http.h, HttpSetProxy)
 	std::string proxy;  // [http:// or socks5://][user:password@]host:port, typed into settings.txt
+	std::string language; // UI language: en, pt, es, pl, it, or de
 	// The server region games start on, a name from the provider's list (catalog.h, Region); empty is Auto: the
 	// provider's own CloudMatch picks the nearest. serverProvider is whose list it came from (NVIDIA, ABYA...), so
 	// another login's games go back to Auto.

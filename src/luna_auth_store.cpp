@@ -1,6 +1,7 @@
 #include "luna_auth_store.h"
 #include "json.h"
 #include "mbedtls/gcm.h"
+#include "mbedtls/sha256.h"
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
@@ -11,6 +12,7 @@
 extern "C" {
 	BOOL XeKeysObfuscate(DWORD ObfKey, const BYTE* pbInp1, DWORD cbInp1, BYTE* pbOut, DWORD* pcbOut);
 	BOOL XeKeysUnObfuscate(DWORD ObfKey, const BYTE* pbInp1, DWORD cbInp1, BYTE* pbOut, DWORD* pcbOut);
+	LONG XeKeysGetConsoleID(BYTE* ConsoleID, char* szConsoleID);
 }
 #endif
 
@@ -20,6 +22,8 @@ const char AUTH_MAGIC[4] = { 'X', 'L', 'N', 'A' };
 const unsigned char AUTH_VERSION = 1;
 const unsigned char AUTH_SCHEME_OBF_CONSOLE = 0;  // XeKeysObfuscate with ObfKey = 1
 const unsigned char AUTH_SCHEME_OBF_ROAM = 1;     // XeKeysObfuscate with ObfKey = 0
+const unsigned char AUTH_SCHEME_CONSOLE_ID = 2;   // AES key masked with SHA256(consoleId KEK || label)
+const unsigned char AUTH_SCHEME_APP_BOUND = 3;    // AES key masked with SHA256(app-bound KEK || label)
 
 const size_t HEADER_LEN = 8;
 const size_t AES_KEY_LEN = 32;
@@ -83,7 +87,108 @@ void AppendMember(std::string& out, const char* key, const std::string& value, b
 	out += JsonQuote(value);
 }
 
+const char* AuthSchemeName(unsigned char scheme) {
+	switch (scheme) {
+	case AUTH_SCHEME_OBF_CONSOLE: return "obf-console";
+	case AUTH_SCHEME_OBF_ROAM: return "obf-roam";
+	case AUTH_SCHEME_CONSOLE_ID: return "console-id";
+	case AUTH_SCHEME_APP_BOUND: return "app-bound";
+	default: return "unknown";
+	}
+}
+
+bool ComputeSha256(const unsigned char* data, size_t len, unsigned char out32[32]) {
+	return mbedtls_sha256_ret(data, len, out32, 0) == 0;
+}
+
+bool ComputeKeyMask(const unsigned char kek[32], unsigned char maskOut[AES_KEY_LEN]) {
+	static const char label[] = "XLUNA-KEY-MASK";
+	unsigned char buf[32 + sizeof(label) - 1];
+	memcpy(buf, kek, 32);
+	memcpy(buf + 32, label, sizeof(label) - 1);
+	bool ok = ComputeSha256(buf, sizeof(buf), maskOut);
+	WipeMemory(buf, sizeof(buf));
+	return ok;
+}
+
+bool ComputeAppBoundKek(unsigned char kekOut[32]) {
+	static const char appConst[] = "XLUNA-APP-BOUND-KEK-V1::XBOX360::AES256GCM::PERSIST";
+	return ComputeSha256((const unsigned char*)appConst, sizeof(appConst) - 1, kekOut);
+}
+
+bool XorKeyWithKek(const unsigned char* inKey, size_t inLen, const unsigned char kek[32],
+	unsigned char* out, size_t outCap, size_t& outLen) {
+	if (!inKey || inLen != AES_KEY_LEN || !out || outCap < AES_KEY_LEN)
+		return false;
+	unsigned char mask[AES_KEY_LEN];
+	if (!ComputeKeyMask(kek, mask))
+		return false;
+	for (size_t i = 0; i < AES_KEY_LEN; i++)
+		out[i] = (unsigned char)(inKey[i] ^ mask[i]);
+	WipeMemory(mask, sizeof(mask));
+	outLen = AES_KEY_LEN;
+	return true;
+}
+
 #ifdef _XBOX
+bool ComputeConsoleIdKek(unsigned char kekOut[32]) {
+	BYTE consoleId[16];
+	char szConsoleId[32];
+	memset(consoleId, 0, sizeof(consoleId));
+	memset(szConsoleId, 0, sizeof(szConsoleId));
+	LONG status = XeKeysGetConsoleID(consoleId, szConsoleId);
+	if (status != 0) {
+		Log("Luna auth: XeKeysGetConsoleID failed (status=0x%08X)", (unsigned)status);
+		WipeMemory(consoleId, sizeof(consoleId));
+		WipeMemory(szConsoleId, sizeof(szConsoleId));
+		return false;
+	}
+	bool nonZero = false;
+	for (int i = 0; i < 5; i++) {
+		if (consoleId[i] != 0) {
+			nonZero = true;
+			break;
+		}
+	}
+	if (!nonZero) {
+		Log("Luna auth: XeKeysGetConsoleID returned all-zero ID");
+		WipeMemory(consoleId, sizeof(consoleId));
+		WipeMemory(szConsoleId, sizeof(szConsoleId));
+		return false;
+	}
+	static const char prefix[] = "XLUNA-CONSOLE-KEK-V1";
+	static const char suffix[] = "X360";
+	unsigned char buf[(sizeof(prefix) - 1) + 5 + (sizeof(suffix) - 1)];
+	size_t pos = 0;
+	memcpy(buf + pos, prefix, sizeof(prefix) - 1);
+	pos += sizeof(prefix) - 1;
+	memcpy(buf + pos, consoleId, 5);
+	pos += 5;
+	memcpy(buf + pos, suffix, sizeof(suffix) - 1);
+	pos += sizeof(suffix) - 1;
+	bool ok = ComputeSha256(buf, pos, kekOut);
+	WipeMemory(buf, sizeof(buf));
+	WipeMemory(consoleId, sizeof(consoleId));
+	WipeMemory(szConsoleId, sizeof(szConsoleId));
+	return ok;
+}
+
+bool VerifyAuthFileSize(const char* path, size_t expectedSize) {
+	HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE) {
+		Log("Luna auth: verify reopen failed for %s (err=%u)", path, (unsigned)GetLastError());
+		return false;
+	}
+	DWORD actual = GetFileSize(file, NULL);
+	CloseHandle(file);
+	if (actual == INVALID_FILE_SIZE || (size_t)actual != expectedSize) {
+		Log("Luna auth: verify size mismatch for %s (got=%u expected=%u)",
+			path, (unsigned)actual, (unsigned)expectedSize);
+		return false;
+	}
+	return true;
+}
+
 bool TryXboxWrapWithKey(DWORD obfKey, const unsigned char* key, size_t keyLen,
 	unsigned char* out, size_t outCap, size_t& outLen) {
 	DWORD wrappedLen = (DWORD)outCap;
@@ -126,29 +231,77 @@ bool XboxWrapKey(void* context, const unsigned char* key, size_t keyLen,
 		Log("Luna auth: using roaming XeKeysObfuscate fallback");
 		return true;
 	}
+	unsigned char kek[32];
+	if (ComputeConsoleIdKek(kek)) {
+		bool ok = XorKeyWithKek(key, keyLen, kek, out, outCap, outLen);
+		WipeMemory(kek, sizeof(kek));
+		if (ok) {
+			if (schemeOut) *schemeOut = AUTH_SCHEME_CONSOLE_ID;
+			Log("Luna auth: using ConsoleID-bound key wrap fallback");
+			return true;
+		}
+	}
+	if (ComputeAppBoundKek(kek)) {
+		bool ok = XorKeyWithKek(key, keyLen, kek, out, outCap, outLen);
+		WipeMemory(kek, sizeof(kek));
+		if (ok) {
+			if (schemeOut) *schemeOut = AUTH_SCHEME_APP_BOUND;
+			Log("Luna auth: using app-bound key wrap fallback");
+			return true;
+		}
+	}
+	Log("Luna auth: all key wrap schemes failed");
 	return false;
 }
 
 bool XboxUnwrapKey(void* context, const unsigned char* wrapped, size_t wrappedLen,
 	unsigned char* out, size_t outCap, size_t& outLen) {
 	unsigned char* schemePtr = (unsigned char*)context;
-	DWORD obfKey = (schemePtr && *schemePtr == AUTH_SCHEME_OBF_ROAM) ? XBOX_OBF_KEY_ROAM : XBOX_OBF_KEY_CONSOLE;
+	unsigned char scheme = schemePtr ? *schemePtr : AUTH_SCHEME_OBF_CONSOLE;
 	if (!wrapped || wrappedLen == 0 || !out || outCap < AES_KEY_LEN)
 		return false;
 
-	unsigned char temp[128];
-	DWORD tempLen = sizeof(temp);
-	BOOL ok = XeKeysUnObfuscate(obfKey, wrapped, (DWORD)wrappedLen, temp, &tempLen);
-	bool valid = ok && tempLen == AES_KEY_LEN && tempLen <= outCap;
-	if (valid) {
-		memcpy(out, temp, tempLen);
-		outLen = (size_t)tempLen;
-	} else {
-		Log("Luna auth: XeKeysUnObfuscate(key=%u) failed (ok=%d len=%u err=%u)",
-			(unsigned)obfKey, (int)ok, (unsigned)tempLen, (unsigned)GetLastError());
+	if (scheme == AUTH_SCHEME_OBF_CONSOLE || scheme == AUTH_SCHEME_OBF_ROAM) {
+		DWORD obfKey = (scheme == AUTH_SCHEME_OBF_ROAM) ? XBOX_OBF_KEY_ROAM : XBOX_OBF_KEY_CONSOLE;
+		unsigned char temp[128];
+		DWORD tempLen = sizeof(temp);
+		BOOL ok = XeKeysUnObfuscate(obfKey, wrapped, (DWORD)wrappedLen, temp, &tempLen);
+		bool valid = ok && tempLen == AES_KEY_LEN && tempLen <= outCap;
+		if (valid) {
+			memcpy(out, temp, tempLen);
+			outLen = (size_t)tempLen;
+		} else {
+			Log("Luna auth: XeKeysUnObfuscate(key=%u) failed (ok=%d len=%u err=%u)",
+				(unsigned)obfKey, (int)ok, (unsigned)tempLen, (unsigned)GetLastError());
+		}
+		WipeMemory(temp, sizeof(temp));
+		return valid;
 	}
-	WipeMemory(temp, sizeof(temp));
-	return valid;
+
+	if (scheme == AUTH_SCHEME_CONSOLE_ID) {
+		unsigned char kek[32];
+		if (!ComputeConsoleIdKek(kek))
+			return false;
+		bool ok = XorKeyWithKek(wrapped, wrappedLen, kek, out, outCap, outLen);
+		WipeMemory(kek, sizeof(kek));
+		if (!ok)
+			Log("Luna auth: ConsoleID key unwrap failed (len=%u)", (unsigned)wrappedLen);
+		return ok;
+	}
+
+	if (scheme == AUTH_SCHEME_APP_BOUND) {
+		unsigned char kek[32];
+		if (!ComputeAppBoundKek(kek))
+			return false;
+		bool ok = XorKeyWithKek(wrapped, wrappedLen, kek, out, outCap, outLen);
+		WipeMemory(kek, sizeof(kek));
+		if (!ok)
+			Log("Luna auth: app-bound key unwrap failed (len=%u)", (unsigned)wrappedLen);
+		return ok;
+	}
+
+	Log("Luna auth: unsupported unwrap scheme %u", (unsigned)scheme);
+	return false;
 }
 
 LunaKeyWrapper MakeXboxKeyWrapper(unsigned char* schemeSlot) {
@@ -171,6 +324,7 @@ std::string LunaSerializeAccount(const LunaAccount& account) {
 	AppendMember(out, "sessionId", account.sessionId, first);
 	AppendMember(out, "tdi", account.tdi, first);
 	AppendMember(out, "customerName", account.customerName, first);
+	AppendMember(out, "selectedProfileId", account.selectedProfileId, first);
 	AppendMember(out, "refreshToken", account.refreshToken, first);
 
 	out += ",\"cookies\":[";
@@ -212,6 +366,7 @@ bool LunaDeserializeAccount(const std::string& json, LunaAccount& account) {
 	parsed.sessionId = JsonString(root, "sessionId", "");
 	parsed.tdi = JsonString(root, "tdi", "");
 	parsed.customerName = JsonString(root, "customerName", "");
+	parsed.selectedProfileId = JsonString(root, "selectedProfileId", "");
 	parsed.refreshToken = JsonString(root, "refreshToken", "");
 
 	Json* cookiesNode = JsonGet(root, "cookies");
@@ -357,7 +512,10 @@ bool LunaOpenAccount(const std::string& blob, const LunaKeyWrapper& wrapper,
 		error = "unsupported auth version";
 		return false;
 	}
-	if (data[5] != AUTH_SCHEME_OBF_CONSOLE && data[5] != AUTH_SCHEME_OBF_ROAM) {
+	if (data[5] != AUTH_SCHEME_OBF_CONSOLE &&
+		data[5] != AUTH_SCHEME_OBF_ROAM &&
+		data[5] != AUTH_SCHEME_CONSOLE_ID &&
+		data[5] != AUTH_SCHEME_APP_BOUND) {
 		error = "invalid auth header";
 		return false;
 	}
@@ -465,15 +623,27 @@ bool LunaSaveAccount(const LunaAccount& account, std::string& error) {
 		DWORD err = GetLastError();
 		DeleteFileA(AUTH_TEMP_PATH);
 		// Fallback to direct write if temp creation failed on game: drive
-		if (!WriteFileString(AUTH_PATH, blob)) {
+		if (!WriteFileString(AUTH_PATH, blob) || !VerifyAuthFileSize(AUTH_PATH, blob.size())) {
 			DWORD err2 = GetLastError();
 			error = "failed to write encrypted session";
-			Log("Luna auth: failed to write encrypted session (tmp err=%u, direct err=%u)",
-				(unsigned)err, (unsigned)err2);
+			Log("Luna auth: failed to write encrypted session (tmp err=%u, direct err=%u, scheme=%u/%s)",
+				(unsigned)err, (unsigned)err2, (unsigned)scheme, AuthSchemeName(scheme));
 			return false;
 		}
-		Log("Luna auth: saved encrypted session (direct write, %u bytes, scheme=%u)",
-			(unsigned)blob.size(), (unsigned)scheme);
+		Log("Luna auth: saved encrypted session (direct write, %u bytes, scheme=%u/%s)",
+			(unsigned)blob.size(), (unsigned)scheme, AuthSchemeName(scheme));
+		return true;
+	}
+	if (!VerifyAuthFileSize(AUTH_TEMP_PATH, blob.size())) {
+		DeleteFileA(AUTH_TEMP_PATH);
+		if (!WriteFileString(AUTH_PATH, blob) || !VerifyAuthFileSize(AUTH_PATH, blob.size())) {
+			error = "failed to verify encrypted session";
+			Log("Luna auth: temp and direct write verification failed (scheme=%u/%s)",
+				(unsigned)scheme, AuthSchemeName(scheme));
+			return false;
+		}
+		Log("Luna auth: saved encrypted session (direct write after temp verify failure, %u bytes, scheme=%u/%s)",
+			(unsigned)blob.size(), (unsigned)scheme, AuthSchemeName(scheme));
 		return true;
 	}
 	if (GetFileAttributesA(AUTH_PATH) != (DWORD)-1) {
@@ -485,21 +655,27 @@ bool LunaSaveAccount(const LunaAccount& account, std::string& error) {
 	}
 	if (!MoveFileA(AUTH_TEMP_PATH, AUTH_PATH)) {
 		DWORD moveErr = GetLastError();
-		if (!WriteFileString(AUTH_PATH, blob)) {
+		if (!WriteFileString(AUTH_PATH, blob) || !VerifyAuthFileSize(AUTH_PATH, blob.size())) {
 			DWORD writeErr = GetLastError();
 			DeleteFileA(AUTH_TEMP_PATH);
 			error = "failed to finalize encrypted session";
-			Log("Luna auth: failed to finalize session (move err=%u, direct err=%u)",
-				(unsigned)moveErr, (unsigned)writeErr);
+			Log("Luna auth: failed to finalize session (move err=%u, direct err=%u, scheme=%u/%s)",
+				(unsigned)moveErr, (unsigned)writeErr, (unsigned)scheme, AuthSchemeName(scheme));
 			return false;
 		}
 		DeleteFileA(AUTH_TEMP_PATH);
-		Log("Luna auth: saved encrypted session (direct fallback, %u bytes, scheme=%u)",
-			(unsigned)blob.size(), (unsigned)scheme);
+		Log("Luna auth: saved encrypted session (direct fallback, %u bytes, scheme=%u/%s)",
+			(unsigned)blob.size(), (unsigned)scheme, AuthSchemeName(scheme));
 		return true;
 	}
-	Log("Luna auth: saved encrypted session (%u bytes, scheme=%u)",
-		(unsigned)blob.size(), (unsigned)scheme);
+	if (!VerifyAuthFileSize(AUTH_PATH, blob.size())) {
+		error = "failed to verify saved session";
+		Log("Luna auth: saved session verification failed after move (scheme=%u/%s)",
+			(unsigned)scheme, AuthSchemeName(scheme));
+		return false;
+	}
+	Log("Luna auth: saved encrypted session (%u bytes, scheme=%u/%s)",
+		(unsigned)blob.size(), (unsigned)scheme, AuthSchemeName(scheme));
 	return true;
 #else
 	(void)account;
@@ -536,12 +712,13 @@ bool LunaLoadAccount(LunaAccount& account, std::string& error) {
 	unsigned char scheme = AUTH_SCHEME_OBF_CONSOLE;
 	LunaKeyWrapper wrapper = MakeXboxKeyWrapper(&scheme);
 	if (!LunaOpenAccount(blob, wrapper, account, error)) {
-		Log("Luna auth: failed to decrypt saved session (%s, size=%u)", error.c_str(), (unsigned)blob.size());
+		Log("Luna auth: failed to decrypt saved session (%s, scheme=%u/%s, size=%u)",
+			error.c_str(), (unsigned)scheme, AuthSchemeName(scheme), (unsigned)blob.size());
 		return false;
 	}
-	Log("Luna auth: loaded encrypted session (%u bytes, scheme=%u, cookies=%u, hasRefresh=%d)",
-		(unsigned)blob.size(), (unsigned)scheme, (unsigned)account.cookies.size(),
-		account.refreshToken.empty() ? 0 : 1);
+	Log("Luna auth: loaded encrypted session (%u bytes, scheme=%u/%s, cookies=%u, hasRefresh=%d)",
+		(unsigned)blob.size(), (unsigned)scheme, AuthSchemeName(scheme),
+		(unsigned)account.cookies.size(), account.refreshToken.empty() ? 0 : 1);
 	return true;
 #else
 	(void)account;

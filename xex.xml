@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- imagexex settings for XLuna.xex (see build.cmd) -->
 <xex>
+  <titleid id="0x584C4E31"/>
   <format>
     <compressed/>
   </format>
   <mediatypes>
     <flash/>
   </mediatypes>
-  <!-- Plain TCP/UDP to NVIDIA instead of Xbox Live's secure sockets -->
+  <!-- Plain TCP/UDP to Amazon Luna instead of Xbox Live's secure sockets -->
   <privilege id="6"/>
 </xex>

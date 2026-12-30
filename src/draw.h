@@ -16,6 +16,8 @@ enum Font {
 bool Init(D3DDevice* device);
 // Starts a frame's UI drawing on a back buffer of this size; End sends what's left to the GPU
 void Begin(int backBufferWidth, int backBufferHeight);
+// Flush queued 2D primitives before a caller temporarily draws with another shader.
+void FlushNow();
 void End();
 // Everything drawn after this is this opaque (0-1), for fading screens in and out
 void SetOpacity(float opacity);

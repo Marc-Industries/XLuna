@@ -50,7 +50,14 @@ Settings SettingsLoad() {
 	s.detailedLog = false;    // off until someone needs it for a bug report
 	s.screenshots = true;
 	s.showFps = false;
+	s.dbgFps = false;
+	s.dbgLatency = false;
+	s.dbgVideo = false;
+	s.dbgNetwork = false;
+	s.dbgAudio = false;
+	s.trailerPreviews = true;
 	s.useProxy = false;
+	s.language = "it";
 	std::string text, proxyError;
 	if (!ReadFileString(PATH, text)) {
 		SettingsApplyProxy(s, proxyError);
@@ -88,9 +95,30 @@ Settings SettingsLoad() {
 	value = Value(text, "detailed_log");
 	if (!value.empty())
 		s.detailedLog = value == "on";
+	value = Value(text, "dbg_fps");
+	if (!value.empty())
+		s.dbgFps = value == "on";
+	value = Value(text, "dbg_latency");
+	if (!value.empty())
+		s.dbgLatency = value == "on";
+	value = Value(text, "dbg_video");
+	if (!value.empty())
+		s.dbgVideo = value == "on";
+	value = Value(text, "dbg_network");
+	if (!value.empty())
+		s.dbgNetwork = value == "on";
+	value = Value(text, "dbg_audio");
+	if (!value.empty())
+		s.dbgAudio = value == "on";
+	value = Value(text, "trailer_previews");
+	if (!value.empty())
+		s.trailerPreviews = value != "off";
 	s.server = Value(text, "server");
 	s.serverProvider = Value(text, "server_provider");
 	s.proxy = Value(text, "proxy");
+	value = Value(text, "language");
+	if (value == "en" || value == "pt" || value == "es" || value == "pl" || value == "it" || value == "de")
+		s.language = value;
 	// A proxy= line added by hand is used unless the settings screen turned it off
 	s.useProxy = !s.proxy.empty() && Value(text, "proxy_on") != "off";
 	value = Value(text, "max_kbps");
@@ -117,16 +145,20 @@ bool SettingsApplyProxy(const Settings& s, std::string& error) {
 }
 
 bool SettingsSave(const Settings& s) {
-	char text[256];
+	char text[512];
 	_snprintf(text, sizeof(text), "resolution=%s\r\ndeblocking=%s\r\nfps=%d\r\nmax_kbps=%d\r\ndecode_threads=%d\r\n"
-		"record=%s\r\nscreenshots=%s\r\nupdate_check=%s\r\ndetailed_log=%s\r\n", s.resolution == RES_1080 ? "1920x1080" :
-		s.resolution == RES_720 ? "1280x720" : "960x544",
+		"record=%s\r\nscreenshots=%s\r\nupdate_check=%s\r\ndetailed_log=%s\r\n"
+		"dbg_fps=%s\r\ndbg_latency=%s\r\ndbg_video=%s\r\ndbg_network=%s\r\ndbg_audio=%s\r\ntrailer_previews=%s\r\n",
+		s.resolution == RES_1080 ? "1920x1080" : s.resolution == RES_720 ? "1280x720" : "960x544",
 		s.deblocking == DEBLOCK_OFF ? "off" : s.deblocking == DEBLOCK_ON ? "always" : "auto", s.fps,
 		s.maxKbps, s.decodeThreads, s.record ? "on" : "off", s.screenshots ? "on" : "off", s.checkUpdates ? "on" : "off",
-		s.detailedLog ? "on" : "off");
+		s.detailedLog ? "on" : "off",
+		s.dbgFps ? "on" : "off", s.dbgLatency ? "on" : "off", s.dbgVideo ? "on" : "off",
+		s.dbgNetwork ? "on" : "off", s.dbgAudio ? "on" : "off", s.trailerPreviews ? "on" : "off");
 	text[sizeof(text) - 1] = 0;
 	// Kept even while it's off, so turning it back on finds it
-	std::string all = std::string(text) + "proxy_on=" + (s.useProxy ? "on" : "off") + "\r\nproxy=" + s.proxy + "\r\n" +
+	std::string all = std::string(text) + "language=" + (s.language.empty() ? "it" : s.language) + "\r\n" +
+		"proxy_on=" + (s.useProxy ? "on" : "off") + "\r\nproxy=" + s.proxy + "\r\n" +
 		"server=" + s.server + "\r\nserver_provider=" + s.serverProvider + "\r\n";
 	std::string proxyError;
 	SettingsApplyProxy(s, proxyError);

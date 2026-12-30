@@ -323,6 +323,11 @@ void Begin(int width, int height) {
 	device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
 }
 
+void FlushNow() {
+	Flush();
+	kind = NONE;
+}
+
 void End() {
 	Flush();
 	kind = NONE;

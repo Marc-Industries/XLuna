@@ -28,12 +28,13 @@ const DWORD PING_INTERVAL_MS = 1000;
 const DWORD PAD_IDLE_RESEND_MS = 500;
 const DWORD MOUSE_MIN_INTERVAL_MS = 8;
 const DWORD STATS_INTERVAL_MS = 5000;
+const DWORD DEBUG_STATS_INTERVAL_MS = 250;
 const DWORD CONNECT_TIMEOUT_MS = 45000;
 const DWORD SILENT_TIMEOUT_MS = 6000;
 const DWORD JOB_PENDING_TIMEOUT_MS = 180000;
 const DWORD JOB_QUEUED_TIMEOUT_MS = 1800000;
 const DWORD ERROR_DISPLAY_MS = 2500;
-const size_t METADATA_INITIAL_BATCH = 6;
+const size_t METADATA_INITIAL_BATCH = 24;
 const DWORD METADATA_INITIAL_BUDGET_MS = 6000;
 
 struct PendingBytes {
@@ -175,6 +176,13 @@ void ZeroVibration() {
 
 LunaDisplayRequest BuildDisplayRequest(const Settings& settings) {
 	LunaDisplayRequest req = LunaDefaultDisplayRequest();
+	if (settings.resolution >= 0 && settings.resolution < RESOLUTION_COUNT) {
+		req.width = RESOLUTION_WIDTH[settings.resolution];
+		req.height = RESOLUTION_HEIGHT[settings.resolution];
+	} else {
+		req.width = 1280;
+		req.height = 720;
+	}
 	if (settings.fps == 30 || settings.fps == 60)
 		req.fps = settings.fps;
 	if (settings.maxKbps >= 1000 && settings.maxKbps <= 15000) {
@@ -254,6 +262,15 @@ int PingRegionCallback(void* context, const std::string& regionName) {
 	return ms;
 }
 
+std::string TodayIsoDate() {
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	char buf[16];
+	_snprintf(buf, sizeof(buf), "%04u-%02u-%02u", (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay);
+	buf[sizeof(buf) - 1] = 0;
+	return buf;
+}
+
 void BuildCatalogGames(const std::vector<LunaShelf>& shelves, std::vector<Game>& games,
 	std::vector<LunaGame>& lunaGames) {
 	games.clear();
@@ -265,15 +282,23 @@ void BuildCatalogGames(const std::vector<LunaShelf>& shelves, std::vector<Game>&
 			std::string appId = !src.asin.empty() ? src.asin : src.gameId;
 			if (appId.empty() || src.title.empty())
 				continue;
-			bool exists = false;
+			int existingIdx = -1;
 			for (size_t k = 0; k < games.size(); k++) {
 				if (games[k].appId == appId) {
-					exists = true;
+					existingIdx = (int)k;
 					break;
 				}
 			}
-			if (exists)
+			if (existingIdx >= 0) {
+				if (games[existingIdx].lastPlayed.empty() && !src.lastPlayed.empty()) {
+					games[existingIdx].lastPlayed = src.lastPlayed;
+					lunaGames[existingIdx].lastPlayed = src.lastPlayed;
+					if (!games[existingIdx].stores.empty() &&
+						games[existingIdx].stores[0].lastPlayed.empty())
+						games[existingIdx].stores[0].lastPlayed = src.lastPlayed;
+				}
 				continue;
+			}
 
 			Game dst;
 			dst.appId = appId;
@@ -285,11 +310,15 @@ void BuildCatalogGames(const std::vector<LunaShelf>& shelves, std::vector<Game>&
 			dst.genres = FormatGenres(src.genres);
 			dst.developer = src.developer;
 			dst.publisher = src.publisher;
+			if (!src.ageRating.empty())
+				dst.ageRating = src.ageRating;
+			dst.lastPlayed = src.lastPlayed;
 			dst.metacritic = -1;
 
 			GameStore gs;
 			gs.appId = appId;
 			gs.store = "LUNA";
+			gs.lastPlayed = dst.lastPlayed;
 			gs.owned = true;
 			gs.selected = true;
 			dst.stores.push_back(gs);
@@ -315,27 +344,44 @@ bool GameNeedsMetadata(const Game& g) {
 	return g.description.size() < 40 || g.developer.empty() || g.publisher.empty() || g.metacritic < 0;
 }
 
-void EnrichCatalogBatch(std::vector<Game>& games, size_t maxCount, DWORD budgetMs) {
+void EnrichCatalogBatch(std::vector<Game>& games, size_t maxNetFetches, DWORD budgetMs) {
 	DWORD start = Ms();
-	size_t enriched = 0;
-	for (size_t i = 0; i < games.size() && enriched < maxCount && !g_quitRequested; i++) {
-		if (Ms() - start >= budgetMs) {
-			Log("Metadata: initial batch budget (%u ms) reached after %u games",
-				(unsigned)budgetMs, (unsigned)enriched);
-			break;
-		}
+	size_t processed = 0;
+	size_t netFetches = 0;
+	for (size_t i = 0; i < games.size() && !g_quitRequested; i++) {
 		if (!GameNeedsMetadata(games[i]))
 			continue;
+		DWORD before = Ms();
+		if (before - start >= budgetMs || netFetches >= maxNetFetches) {
+			// Still apply anything already present in disk/memory cache instantaneously?
+			// MetadataEnrichGame skips network only if cached; guard by elapsed > 15 ms as proxy for network call.
+			if (netFetches >= maxNetFetches || before - start >= budgetMs)
+				break;
+		}
 		MetadataEnrichGame(games[i]);
-		enriched++;
+		processed++;
+		if (Ms() - before > 20)
+			netFetches++;
 	}
-	if (enriched > 0)
-		Log("Metadata: enriched %u catalog games in %u ms", (unsigned)enriched, (unsigned)(Ms() - start));
+	if (processed > 0)
+		Log("Metadata: enriched %u catalog games (%u net lookups) in %u ms",
+			(unsigned)processed, (unsigned)netFetches, (unsigned)(Ms() - start));
 }
 
-void UpdateLibraryMetadata(Game* libGame, const LunaGame& detail) {
+void UpdateLibraryMetadata(Game* libGame, const LunaGame& detail, bool started) {
 	if (!libGame)
 		return;
+	if (started)
+		libGame->lastPlayed = TodayIsoDate();
+	else if (libGame->lastPlayed.empty() && !detail.lastPlayed.empty())
+		libGame->lastPlayed = detail.lastPlayed;
+	for (size_t i = 0; i < libGame->stores.size(); i++) {
+		if (libGame->stores[i].store == "LUNA" || libGame->stores[i].appId == libGame->appId) {
+			if (started || libGame->stores[i].lastPlayed.empty())
+				libGame->stores[i].lastPlayed = libGame->lastPlayed;
+			break;
+		}
+	}
 	if (!detail.description.empty() && libGame->description.size() < detail.description.size())
 		libGame->description = detail.description;
 	if (!detail.developer.empty() && libGame->developer.empty())
@@ -367,12 +413,31 @@ std::string SyncShelves(const LunaAccount& account, std::vector<Game>& games, st
 		return "Aggiornamento fallito";
 	}
 	BuildCatalogGames(shelves, games, lunaGames);
+	std::vector<std::string> currentTitles;
+	currentTitles.reserve(games.size());
+	for (size_t i = 0; i < games.size(); i++)
+		currentTitles.push_back(games[i].title);
+	MetadataPruneCache(currentTitles);
 	EnrichCatalogBatch(games, METADATA_INITIAL_BATCH, METADATA_INITIAL_BUDGET_MS);
+	MetadataSaveCache();
 	char note[64];
 	_snprintf(note, sizeof(note), "%u giochi", (unsigned)games.size());
 	note[sizeof(note) - 1] = 0;
 	Log("Luna catalog refreshed: %u shelves, %u games", (unsigned)shelves.size(), (unsigned)games.size());
 	return note;
+}
+
+std::vector<ProfileChoice> ToProfileChoices(const LunaAccount& account) {
+	std::vector<ProfileChoice> choices;
+	choices.reserve(account.profiles.size());
+	for (size_t i = 0; i < account.profiles.size(); i++) {
+		ProfileChoice c;
+		c.id = account.profiles[i].id;
+		c.name = account.profiles[i].name;
+		c.avatarUrl = account.profiles[i].avatarUrl;
+		choices.push_back(c);
+	}
+	return choices;
 }
 
 bool SendChannelBytes(LunaSessionState& state, int stream, const LunaBytes& bytes) {
@@ -747,7 +812,7 @@ void ShowTransientStatus(const char* message, DWORD ms) {
 	SleepInterruptible(ms);
 }
 
-void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings& settings) {
+bool RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings& settings) {
 	std::string error;
 	UiSetStatus("Verifica PIN e dettagli gioco");
 	bool pinRequired = false;
@@ -762,11 +827,11 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		_snprintf(msg, sizeof(msg), "Dettagli gioco non disponibili: %s", error.empty() ? "errore" : error.c_str());
 		msg[sizeof(msg) - 1] = 0;
 		ShowTransientStatus(msg, ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 	if (chosen.gameId.empty() || chosen.playToken.empty()) {
 		ShowTransientStatus("Gioco non avviabile: gameId o playToken mancante", ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 
 	LunaDisplayRequest disp = BuildDisplayRequest(settings);
@@ -775,7 +840,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 	if (!media) {
 		Log("Luna MediaCreate failed: %s", error.c_str());
 		ShowTransientStatus("Trasporto WebRTC non disponibile", ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 
 	std::string localIp = AddressText(NetLocalAddress());
@@ -804,7 +869,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		_snprintf(msg, sizeof(msg), "Impossibile creare la sessione: %s", error.empty() ? "errore" : error.c_str());
 		msg[sizeof(msg) - 1] = 0;
 		ShowTransientStatus(msg, ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 	Log("Luna session job created: %s", jobId.c_str());
 
@@ -859,7 +924,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		Log("Luna job cancelled by user");
 		LunaCancelSessionJob(account, jobId);
 		MediaDestroy(media);
-		return;
+		return false;
 	}
 	if (!jobReady || job.answerSdp.empty()) {
 		char msg[260];
@@ -868,7 +933,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		msg[sizeof(msg) - 1] = 0;
 		MediaDestroy(media);
 		ShowTransientStatus(msg, ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 
 	LunaAnswer answer;
@@ -879,7 +944,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		if (!job.sessionId.empty())
 			LunaTerminateSession(account, job.sessionId);
 		ShowTransientStatus("Risposta SDP Luna non valida", ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 	LogAnswerSummary(answer);
 	MediaSetLunaRemoteDescription(media, answer);
@@ -890,7 +955,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		if (!job.sessionId.empty())
 			LunaTerminateSession(account, job.sessionId);
 		ShowTransientStatus("Decoder video non avviabile", ERROR_DISPLAY_MS);
-		return;
+		return false;
 	}
 	MediaSetVideoSink(media, OnLunaVideo, NULL);
 
@@ -943,6 +1008,13 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 
 	MediaSetChannelSink(media, OnLunaChannel, &state);
 	OverlayReset(disp.width, disp.height);
+	OverlayDebugFlags dbgFlags;
+	dbgFlags.fps = settings.dbgFps;
+	dbgFlags.latency = settings.dbgLatency;
+	dbgFlags.video = settings.dbgVideo;
+	dbgFlags.network = settings.dbgNetwork;
+	dbgFlags.audio = settings.dbgAudio;
+	OverlaySetDebugFlags(dbgFlags);
 	UiSetPlaying(chosen.title.c_str());
 	UiSetStatus("Connessione allo streaming Luna");
 
@@ -951,13 +1023,21 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 	g_leaveRunning = false;
 	g_streaming = true;
 
+	bool haveDebugBaseline = false;
+	DWORD lastDebugStatsMs = state.startMs;
+	unsigned int lastShownFrames = 0;
+	unsigned int lastMediaBytes = 0;
+	unsigned int lastDecodedFrames = 0;
+	unsigned int lastDecodeMsTotal = 0;
+
 	while (!g_quitRequested) {
 		if (!MediaPoll(media, INPUT_POLL_MS)) {
 			Log("Luna MediaPoll failed: %s", MediaFailure(media).c_str());
 			break;
 		}
+		DWORD nowMs = Ms();
 		if (!state.connectedAtMs && MediaDtlsConnected(media)) {
-			state.connectedAtMs = Ms();
+			state.connectedAtMs = nowMs;
 			state.lastStatsMs = state.connectedAtMs;
 			state.lastVideoAtMs = state.connectedAtMs;
 			UiSetStatus("Streaming Amazon Luna attivo");
@@ -990,21 +1070,64 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		if (videoPackets != state.lastVideoPackets) {
 			state.sawVideo = true;
 			state.lastVideoPackets = videoPackets;
-			state.lastVideoAtMs = Ms();
-		} else if (state.connectedAtMs && state.sawVideo && Ms() - state.lastVideoAtMs > SILENT_TIMEOUT_MS) {
+			state.lastVideoAtMs = nowMs;
+		} else if (state.connectedAtMs && state.sawVideo && nowMs - state.lastVideoAtMs > SILENT_TIMEOUT_MS) {
 			Log("Luna: no video packets for %u s, ending stream", (unsigned)(SILENT_TIMEOUT_MS / 1000));
 			state.streamWentSilent = true;
 			break;
 		}
 
-		if (!state.connectedAtMs && Ms() - state.startMs > CONNECT_TIMEOUT_MS) {
+		if (!state.connectedAtMs && nowMs - state.startMs > CONNECT_TIMEOUT_MS) {
 			Log("Luna: ICE/DTLS connection timeout after %u s", (unsigned)(CONNECT_TIMEOUT_MS / 1000));
 			break;
 		}
 
-		if (state.connectedAtMs && Ms() - state.lastStatsMs >= STATS_INTERVAL_MS) {
+		if (OverlayGetDebugFlags().Any()) {
+			if (!haveDebugBaseline || nowMs - lastDebugStatsMs >= DEBUG_STATS_INTERVAL_MS) {
+				DWORD dt = haveDebugBaseline ? (nowMs - lastDebugStatsMs) : 0;
+				const MediaStats& mst = MediaGetStats(media);
+				VideoStats vst = VideoGetStats();
+				AudioStats ast = AudioGetStats();
+				unsigned int dShown = (haveDebugBaseline && vst.shown >= lastShownFrames)
+					? (vst.shown - lastShownFrames) : 0;
+				unsigned int dBytes = (haveDebugBaseline && mst.bytes >= lastMediaBytes)
+					? (mst.bytes - lastMediaBytes) : 0;
+				unsigned int dDecoded = (haveDebugBaseline && vst.decoded >= lastDecodedFrames)
+					? (vst.decoded - lastDecodedFrames) : 0;
+				unsigned int dDecodeMs = (haveDebugBaseline && vst.decodeMsTotal >= lastDecodeMsTotal)
+					? (vst.decodeMsTotal - lastDecodeMsTotal) : 0;
+				lastShownFrames = vst.shown;
+				lastMediaBytes = mst.bytes;
+				lastDecodedFrames = vst.decoded;
+				lastDecodeMsTotal = vst.decodeMsTotal;
+				lastDebugStatsMs = nowMs;
+				haveDebugBaseline = true;
+
+				StreamDebugStats ds;
+				ds.fps = dt ? (float)dShown * 1000.0f / (float)dt : 0.0f;
+				ds.rttMs = mst.rttMs ? (float)mst.rttMs : -1.0f;
+				ds.decodeAvgMs = dDecoded && dDecodeMs ? (float)dDecodeMs / (float)dDecoded : -1.0f;
+				ds.decodeMaxMs = dt && vst.windowDecodeMs ? (float)vst.windowDecodeMs : -1.0f;
+				ds.width = vst.width > 0 ? vst.width : disp.width;
+				ds.height = vst.height > 0 ? vst.height : disp.height;
+				ds.kbps = dt ? (int)((unsigned long long)dBytes * 8ull / dt) : 0;
+				ds.dropped = vst.dropped;
+				ds.packets = mst.packets;
+				ds.lost = mst.unrecovered;
+				ds.recovered = mst.recovered;
+				ds.plis = mst.plis;
+				ds.audioDecoded = ast.decoded;
+				ds.audioUnderruns = ast.underruns;
+				ds.audioDrops = ast.dropped;
+				OverlaySetDebugStats(ds);
+			}
+		} else {
+			haveDebugBaseline = false;
+		}
+
+		if (settings.detailedLog && state.connectedAtMs && nowMs - state.lastStatsMs >= STATS_INTERVAL_MS) {
 			LogLunaStats(state);
-			state.lastStatsMs = Ms();
+			state.lastStatsMs = nowMs;
 		}
 	}
 
@@ -1038,6 +1161,7 @@ void RunLunaSession(const LunaAccount& account, LunaGame& chosen, const Settings
 		ShowTransientStatus("Streaming interrotto: nessun video ricevuto", ERROR_DISPLAY_MS);
 	else if (!state.connectedAtMs && !g_quitRequested)
 		ShowTransientStatus("Connessione streaming Luna non riuscita", ERROR_DISPLAY_MS);
+	return state.connectedAtMs != 0;
 }
 
 }  // namespace
@@ -1050,6 +1174,7 @@ void LunaRun() {
 		return;
 	}
 	MetadataInit();
+	MetadataLoadCache();
 
 	Settings settings = SettingsLoad();
 	if (settings.checkUpdates)
@@ -1058,6 +1183,7 @@ void LunaRun() {
 	LunaAccount account;
 	std::string authError;
 	bool signedIn = false;
+	bool freshDeviceLogin = false;
 	bool loaded = LunaLoadAccount(account, authError);
 	if (loaded) {
 		bool authRejected = false;
@@ -1133,6 +1259,26 @@ void LunaRun() {
 		std::string saveError;
 		if (!LunaSaveAccount(account, saveError))
 			Log("Luna auth: warning, could not save encrypted session: %s", saveError.c_str());
+		freshDeviceLogin = true;
+	}
+
+	std::vector<ProfileChoice> profileChoices = ToProfileChoices(account);
+	UiSetProfiles(profileChoices, account.selectedProfileId);
+	if (!profileChoices.empty() && (freshDeviceLogin || (profileChoices.size() > 1 && account.selectedProfileId.empty()))) {
+		std::string picked = UiPickProfile(profileChoices, account.selectedProfileId);
+		if (g_quitRequested)
+			return;
+		if (!picked.empty() && picked != account.selectedProfileId) {
+			std::string profErr;
+			if (LunaSelectProfile(account, picked, profErr)) {
+				UiSetProfiles(ToProfileChoices(account), account.selectedProfileId);
+				std::string saveErr;
+				if (!LunaSaveAccount(account, saveErr))
+					Log("Luna auth: warning, could not save selected profile: %s", saveErr.c_str());
+			} else {
+				Log("Luna profile select failed: %s", profErr.c_str());
+			}
+		}
 	}
 
 	UiSetStatus("Misura latenza regioni Luna");
@@ -1206,6 +1352,32 @@ void LunaRun() {
 			UiSetSyncNote(SyncShelves(account, library, lunaGames));
 			continue;
 		}
+		if (choice.action == MENU_SWITCH_PROFILE) {
+			std::vector<ProfileChoice> choices = ToProfileChoices(account);
+			if (choices.empty())
+				continue;
+			std::string picked = UiPickProfile(choices, account.selectedProfileId);
+			if (g_quitRequested)
+				return;
+			if (!picked.empty() && picked != account.selectedProfileId) {
+				std::string profErr;
+				if (LunaSelectProfile(account, picked, profErr)) {
+					UiSetProfiles(ToProfileChoices(account), account.selectedProfileId);
+					std::string saveErr;
+					if (!LunaSaveAccount(account, saveErr))
+						Log("Luna auth: warning, could not save selected profile: %s", saveErr.c_str());
+					UiSetSyncNote(SyncShelves(account, library, lunaGames));
+				} else {
+					Log("Luna profile switch failed: %s", profErr.c_str());
+					char msg[240];
+					_snprintf(msg, sizeof(msg), "Cambio profilo non riuscito: %s",
+						profErr.empty() ? "errore" : profErr.c_str());
+					msg[sizeof(msg) - 1] = 0;
+					ShowTransientStatus(msg, ERROR_DISPLAY_MS);
+				}
+			}
+			continue;
+		}
 		if (choice.action == MENU_LOAD_ALL) {
 			continue;
 		}
@@ -1220,14 +1392,15 @@ void LunaRun() {
 		}
 
 		settings = SettingsLoad();
-		RunLunaSession(account, chosen, settings);
+		bool started = RunLunaSession(account, chosen, settings);
 
 		if (g_quitRequested) {
 			WaitForBackRelease();
 			g_quitRequested = false;
 			g_leaveRunning = false;
 		}
-		UpdateLibraryMetadata(FindLibraryGame(library, choice.appId), chosen);
+		UpdateLibraryMetadata(FindLibraryGame(library, choice.appId), chosen, started);
+		MetadataSaveCache();
 	}
 }
 

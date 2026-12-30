@@ -32,10 +32,43 @@ void OverlaySetCursorModeWithSink(bool enabled, const OverlayInputSink& sink);
 // For drawing, render thread
 const int KEYBOARD_ROWS = 6, KEYBOARD_COLUMNS = 12;
 const int KEYBOARD_SPECIAL_ROW = 4;    // Shift, Space, Enter, arrows...; Insert, End, Page Up/Down and F keys below it
-const int MENU_ROWS = 5;    // back to game, mouse, keyboard, leave game running, exit game
+const int MENU_ROWS = 6;    // back to game, mouse, keyboard, debug submenu, leave game running, exit game
+const int DEBUG_ROWS = 6;   // FPS, Latency, Video, Network, Audio, All debug info
+
+struct OverlayDebugFlags {
+	bool fps;
+	bool latency;
+	bool video;
+	bool network;
+	bool audio;
+	bool Any() const { return fps || latency || video || network || audio; }
+	bool All() const { return fps && latency && video && network && audio; }
+};
+
+struct StreamDebugStats {
+	float fps;
+	// Floats are intentional: ui.cpp formats these values with %f.
+	float rttMs;       // milliseconds, -1 until an ICE RTT sample is available
+	float decodeAvgMs; // milliseconds per decoded picture in the latest stats interval, -1 when unavailable
+	float decodeMaxMs; // milliseconds, max decoder call in the latest VideoGetStats interval, -1 when unavailable
+	int width;
+	int height;
+	int kbps;
+	unsigned int dropped;
+	unsigned int packets;
+	unsigned int lost;
+	unsigned int recovered;
+	unsigned int plis;
+	unsigned int audioDecoded;
+	unsigned int audioUnderruns;
+	unsigned int audioDrops;
+};
+
 struct OverlayView {
 	bool menu;              // the hold-Back menu is open
 	int menuRow;
+	bool debugMenu;         // the right-side Debug submenu is open
+	int debugRow;
 	bool cursor;            // the controller is a mouse
 	DWORD cursorOnAt;       // when cursor mode was turned on, for showing its controls for a moment
 	bool keyboard;          // the on-screen keyboard is open
@@ -44,8 +77,14 @@ struct OverlayView {
 	bool confirmExit;       // the "Exit game?" question is open
 	int confirmRow;         // 0 keep playing, 1 exit
 	float backHoldProgress; // 0..1 visual progress while Back is held to open/close the menu
+	OverlayDebugFlags debug;
 };
 OverlayView OverlayGetView();
+OverlayDebugFlags OverlayGetDebugFlags();
+void OverlaySetDebugFlags(const OverlayDebugFlags& flags);
+void OverlaySetDebugStats(const StreamDebugStats& stats);
+StreamDebugStats OverlayGetDebugStats();
 // The label of a keyboard key as drawn, with Shift applied to letters and symbols
 const char* OverlayKeyLabel(int row, int column, bool shift);
 const char* OverlayMenuLabel(int row, const OverlayView& view);
+const char* OverlayDebugLabel(int row);

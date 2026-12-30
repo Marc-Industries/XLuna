@@ -7,6 +7,8 @@
 // of its own, and the newest picture handed to the renderer.
 // Uses the decoder settings: deblocking, decoder threads, VMX and recording
 bool VideoStart(std::string& error, const Settings& settings);
+// Registers the FFmpeg components shared by the stream decoder and trailer demuxer.
+void VideoFfmpegInit();
 void VideoStop();
 // Decodes game:\record.avc (made with the Record setting during a stream) in plain C and with VMX on one to six slice
 // threads, logs the speed and a checksum of the pictures; returns a one line summary

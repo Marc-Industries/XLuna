@@ -28,8 +28,13 @@ struct Game {
 	std::string developer;    // developer name (from Luna or external metadata)
 	std::string publisher;    // publisher name (from Luna or external metadata)
 	int metacritic;           // Metacritic score 0-100, or -1 if unavailable
+	int releaseYear;          // Release year (e.g. 2015), or 0 if unavailable
+	std::string ageRating;    // Age rating badge (e.g. "PEGI 18")
+	std::vector<std::string> screenshots; // Up to 4 screenshot URLs
+	std::string trailerUrl;   // Optional Steam MP4 trailer URL
+	std::string trailerHlsUrl; // Optional Steam HLS trailer URL for bounded previews
 
-	Game() : metacritic(-1) {}
+	Game() : metacritic(-1), releaseYear(0) {}
 };
 
 // A store linked to the account (STEAM, XBOX, UPLAY...) and its last library sync, as GeForce NOW reports it

@@ -594,6 +594,10 @@ std::string VideoBenchmark() {
 	return summary;
 }
 
+void VideoFfmpegInit() {
+	InitializeOnce();
+}
+
 bool VideoStart(std::string& error, const Settings& settings) {
 	InitializeOnce();
 	ff_gfn_use_vmx = 1;

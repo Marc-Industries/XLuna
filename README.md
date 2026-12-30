@@ -2,7 +2,7 @@
 
 XLuna is a native Amazon Luna cloud-gaming client for modded Xbox 360 consoles, built as a standalone retail-encrypted `.xex` executable.
 
-> **Pre-release status:** XLuna builds cleanly with the Xbox 360 XDK and passes all offline host test suites (`luna_api`, `luna_auth_store`, `luna_input`, `webrtc`), but live end-to-end streaming on real Xbox 360 hardware with an authorized Amazon Luna account has not yet been tested. See [Current Status & Known Limitations](#current-status--known-limitations).
+> **Hardware status:** XLuna has been exercised on a modded Xbox 360 with a live Amazon Luna account, including catalog browsing and game streaming. See [Current Status & Known Limitations](#current-status--known-limitations).
 
 ---
 
@@ -10,7 +10,7 @@ XLuna is a native Amazon Luna cloud-gaming client for modded Xbox 360 consoles, 
 
 - **Amazon device-code sign-in:** Authenticates using the device-code flow (`amazon.it/code` by default, with 14 supported Amazon marketplaces defined in `src/luna_api.cpp`: `it`, `fr`, `de`, `co.uk`, `es`, `pl`, `nl`, `se`, `com.be`, `at`, `pt`, `lu`, `com`, `ca`).
 - **Encrypted login persistence:** Session cookies and the refresh token are encrypted with AES-256-GCM (mbedTLS) using a random key wrapped to the console via `XeKeysObfuscate` and stored in `game:\luna_auth.bin`. Plaintext credentials are never written to disk; signing out deletes the file.
-- **Catalog and session lifecycle:** Fetches catalog shelves and lazy-loaded widgets, looks up game details, measures region latency, and manages session jobs (`createGameSessionJob`, queued/pending polling, cancellation, and termination).
+- **Catalog and session lifecycle:** Fetches catalog shelves and lazy-loaded widgets, groups games into browsable categories, supports a persistent My Library, looks up game details, measures region latency, and manages session jobs (`createGameSessionJob`, queued/pending polling, cancellation, and termination).
 - **Custom lightweight WebRTC stack:** No external WebRTC library. Implements:
   - ICE controlling agent with multi-candidate STUN connectivity checks
   - DTLS 1.2 with `use_srtp` via mbedTLS 2.28.10 LTS (supporting both DTLS client and **server** roles when the remote peer answers `a=setup:active`)
@@ -18,7 +18,9 @@ XLuna is a native Amazon Luna cloud-gaming client for modded Xbox 360 consoles, 
   - SCTP/DCEP data channels: `inputChannel` (stream 1, unordered, partial-reliable with 0 retransmits) and `clientMessageChannel` (stream 3, reliable, ordered)
 - **Protobuf data-channel protocol:** Encodes and parses session hello, display request, client info, ping, input-ready, gamepad connection and state reports with loss-tolerant repeats, relative/absolute mouse motion, mouse wheel and buttons, DOM keyboard events, pointer-mode acknowledgements, cursor image metadata, controller rumble (`XInputSetState`), and 16-byte server message header framing.
 - **Video and audio playback:** Software H.264 decoding via FFmpeg 1.2 with hand-written Xbox 360 VMX128 acceleration (`vmx/*.c`) and multi-threaded slice decoding, plus stereo Opus 1.5.2 audio playback through XAudio2.
-- **Native Direct3D 9 interface & overlay:** Custom UI with embedded fonts, settings persistence (`game:\settings.txt`), in-game mouse cursor mode and on-screen keyboard, detailed telemetry logging (`game:\XLuna.log` plus UDP broadcast on port `47555`), and optional GitHub Releases update checks.
+- **Netflix-style interface:** A featured Home hero, horizontal game rows, a categorized catalog, dedicated game detail pages, and an account-aware My Library.
+- **Trailer previews:** Optional HLS/MP4 previews on Home and game pages use a separate decoder path from game streaming. Automatic previews can be disabled in Settings; manually selected trailers remain available.
+- **Native Direct3D 9 interface & overlay:** Custom UI with embedded Outfit and Space Grotesk fonts, selectable English, Portuguese, Spanish, Polish, Italian, and German text, persistent settings (`game:\settings.txt`), in-game mouse cursor mode and on-screen keyboard, detailed telemetry logging (`game:\XLuna.log` plus UDP broadcast on port `47555`), and optional GitHub Releases update checks.
 
 ---
 
@@ -39,7 +41,10 @@ Xbox 360 (XLuna.xex)
   |       '-- SCTP / DCEP --> clientMessageChannel (stream 3, reliable ordered)
   |                       --> inputChannel         (stream 1, unordered rexmit=0)
   |
-  '-- [3] Data-Channel Messaging (src/luna_input.cpp)
+  |-- [3] Optional trailer previews (src/trailer.cpp)
+  |     HLS/MP4 -> separate FFmpeg decoder -> Direct3D 9
+  |
+  '-- [4] Data-Channel Messaging (src/luna_input.cpp)
         Startup: session hello -> display request -> client info -> 1 s ping
         Input:   input-ready -> gamepad / mouse / keyboard (loss-tolerant repeats)
         Server:  16-byte header framing -> rumble, pointer mode, cursor metadata
@@ -61,6 +66,7 @@ The active backend is selected in `src/backend.cpp` (`ACTIVE_BACKEND = BACKEND_L
 | `src/sdp.h`, `src/sdp.cpp` | SDP offer/answer generation and parsing (ICE candidates, `a=setup`, fingerprints, payloads) |
 | `src/sctp.h`, `src/sctp.cpp` | SCTP association over DTLS and DCEP data-channel negotiation |
 | `src/video.h`, `src/video.cpp` | H.264 stream assembly and multi-threaded FFmpeg + VMX128 decoding |
+| `src/trailer.h`, `src/trailer.cpp` | Optional HLS/MP4 trailer playback, isolated from the game RTP decoder |
 | `src/audio.h`, `src/audio.cpp` | Opus 1.5.2 decoding and XAudio2 stereo playback |
 | `src/input.h`, `src/input.cpp` | Key definitions, char-to-virtual-key/scancode mapping, mouse button definitions |
 | `src/overlay.h`, `src/overlay.cpp` | In-game overlay state machine: mouse cursor mode, on-screen keyboard, menu definitions |
@@ -84,6 +90,10 @@ The active backend is selected in `src/backend.cpp` (`ACTIVE_BACKEND = BACKEND_L
    - Note: the built-in self-updater only swaps the executable when running as `default.xex`; otherwise update manually by replacing `XLuna.xex`.
 4. Follow the on-screen sign-in instructions by visiting the displayed Amazon code URL (default: `https://www.amazon.it/code`) and entering the short code.
 5. Wait for the catalog to load, select a game, and start streaming.
+
+### Aurora Artwork
+
+Aurora does not load `GC*.asset` or `IC*.asset` files from beside `XLuna.xex`. Its stored title assets live under `Aurora\Data\GameData\<TitleID>_<ContentID>`; Aurora assigns the content ID after scanning the title. Aurora's user-import workflow instead uses image files under `Aurora\User\Import\<TitleID>\` and imports them from Aurora's Assets settings. XLuna's title ID is `584C4E31`.
 
 ### Diagnostics & Logging
 
@@ -134,7 +144,7 @@ By default this prints incoming lines and appends them to `build\console.log`. Y
 - **Xbox 360 XDK** (21256.3) with the **Jul12 TechPreview compiler** (`%XDK%\TechPreview\Jul12Compiler`).
   - Set the `XDK` environment variable to your SDK root if it is not installed at the default path in `build.cmd`.
 - **Python 3**
-- **PowerShell** (used for checksum verification and retail `.xex` encryption via `tools\xex-retail.ps1`)
+- **PowerShell** (used for dependency checksum verification)
 - **curl**, **tar**, and **git**
 
 ### Steps
@@ -152,13 +162,13 @@ By default this prints incoming lines and appends them to `build\console.log`. Y
    python -I tools\build_opus.py
    ```
 
-3. Build and retail-encrypt `build\XLuna.xex`:
+3. Build `build\XLuna.xex`:
 
    ```bat
    build.cmd
    ```
 
-   `build.cmd` compiles mbedTLS (cached in `build\mbedtls-2.28.10.lib`), compiles `src\*.cpp`, links `build\XLuna.exe`, packages `build\XLuna.xex` with `xex.xml`, and runs `tools\xex-retail.ps1` to encrypt it for retail consoles.
+   `build.cmd` compiles mbedTLS (cached in `build\mbedtls-2.28.10.lib`), compiles `src\*.cpp`, links `build\XLuna.exe`, and packages `build\XLuna.xex` with `xex.xml`. Developer-only options are disabled by default; set `XLUNA_DEVELOPER_OPTIONS=1` before building to enable them. The XDK output is devkit-encrypted unless a local retail conversion tool is available; no retail-key conversion utility is bundled in this repository.
 
 ### Single-File Compile Check
 
@@ -170,22 +180,11 @@ tools\check.cmd src\luna.cpp src\webrtc.cpp
 
 ---
 
-## Running Offline Tests
-
-Host unit test suites compile with **Visual Studio 2022 Build Tools** (`vcvars64.bat`) into temporary directories and run without Xbox 360 hardware:
-
-```bat
-tests\luna_api\run.cmd
-tests\luna_auth_store\run.cmd
-tests\luna_input\run.cmd
-tests\webrtc\run.cmd
-```
-
 ---
 
 ## Current Status & Known Limitations
 
-- **Hardware validation pending:** The `.xex` compiles cleanly and all four offline host test suites pass, but live end-to-end streaming against Amazon Luna has **not** yet been verified on real Xbox 360 hardware with an active Luna account.
+- **Hardware validation:** Live sign-in, catalog browsing, and game streaming have been exercised on Xbox 360 hardware. Trailer preview decoding has also been tested on console; previews remain optional in Settings.
 - **No TURN relay:** Only direct/STUN ICE checks are implemented. Sessions that provide only `relay` candidates cannot connect directly.
 - **Remote cursor bitmaps not rendered:** Server-sent cursor image messages are parsed and logged safely, but cursor bitmaps are not yet drawn on screen.
 - **Encrypted login caveats:** On real Xbox 360 hardware, `game:\luna_auth.bin` is bound to the console's key vault via `XeKeysObfuscate` and cannot be decrypted on another console. In emulators where that kernel call is unavailable or stubbed, XLuna fails closed (logs a warning, writes nothing to disk, and continues normally). If startup sign-in fails with a saved session (including on a transient network error), the saved file is deleted and device-code sign-in is shown.

@@ -635,6 +635,8 @@ void WalkGameStrings(const Json* node, const char* key, LunaGame& game, std::str
 	}
 }
 
+std::string GameLastPlayed(const Json* node);
+
 LunaGame ExtractGame(const Json* widget) {
 	Json* data = JsonGet(widget, "presentationData");
 	Json* hover = JsonGet(data, "hoverDetails");
@@ -669,6 +671,9 @@ LunaGame ExtractGame(const Json* widget) {
 		game.title = FirstString(hover, hoverTitleKeys, 2);
 	game.gameId = FirstString(data, idKeys, 2);
 	game.asin = JsonExactString(data, "asin");
+	game.lastPlayed = GameLastPlayed(data);
+	if (game.lastPlayed.empty())
+		game.lastPlayed = GameLastPlayed(hover);
 	game.imageLandscape = FirstString(data, landKeys, 6);
 	game.imagePortrait = FirstString(data, portKeys, 4);
 	if (game.imagePortrait.empty())
@@ -751,10 +756,17 @@ std::string RowTitle(const Json* row, const std::string& fallback) {
 	return fallback;
 }
 
+std::string GameLastPlayed(const Json* node) {
+	static const char* const keys[] = {"lastPlayedDate", "lastPlayedAt", "lastPlayed"};
+	return FirstString(node, keys, 3);
+}
+
 void ParseGameDetailNode(const Json* node, LunaGame& game) {
 	if (!node)
 		return;
 	if (node->type == JSON_OBJECT) {
+		if (game.lastPlayed.empty())
+			game.lastPlayed = GameLastPlayed(node);
 		std::string type = JsonExactString(node, "type");
 		Json* data = JsonGet(node, "presentationData");
 		if (type == "PRODUCT_DETAIL" && data && data->type == JSON_OBJECT) {
@@ -900,6 +912,71 @@ void FindFirstProfileId(const Json* node, std::string& profileId) {
 			if (!profileId.empty())
 				return;
 		}
+	}
+}
+
+std::string FirstAvatarUrl(const Json* obj) {
+	if (!obj || obj->type != JSON_OBJECT)
+		return std::string();
+	static const char* const keys[] = {"avatarUrl", "imageUrl", "iconUrl", "avatar"};
+	for (size_t i = 0; i < 4; i++) {
+		Json* v = JsonGet(obj, keys[i]);
+		if (!v)
+			continue;
+		if (v->type == JSON_STRING && !v->text.empty())
+			return v->text;
+		if (v->type == JSON_OBJECT) {
+			std::string nested = JsonExactString(v, "url");
+			if (!nested.empty())
+				return nested;
+		}
+	}
+	return std::string();
+}
+
+void CollectProfiles(const Json* node, std::vector<LunaProfile>& profiles) {
+	if (!node)
+		return;
+	if (node->type == JSON_OBJECT) {
+		static const char* const idKeys[] = {"profileId", "playerProfileId"};
+		static const char* const nameKeys[] = {"name", "displayName", "profileName", "gamerTag"};
+		std::string id = FirstString(node, idKeys, 2);
+		if (!id.empty()) {
+			std::string name = FirstString(node, nameKeys, 4);
+			std::string avatarUrl = FirstAvatarUrl(node);
+			Json* defNode = JsonGet(node, "isDefault");
+			if (!defNode)
+				defNode = JsonGet(node, "default");
+			bool isDefault = (defNode && defNode->type == JSON_BOOL && defNode->number != 0);
+
+			size_t existing = profiles.size();
+			for (size_t i = 0; i < profiles.size(); i++) {
+				if (profiles[i].id == id) {
+					existing = i;
+					break;
+				}
+			}
+			if (existing == profiles.size()) {
+				LunaProfile profile;
+				profile.id = id;
+				profile.name = name;
+				profile.avatarUrl = avatarUrl;
+				profile.isDefault = isDefault;
+				profiles.push_back(profile);
+			} else {
+				if (profiles[existing].name.empty() && !name.empty())
+					profiles[existing].name = name;
+				if (profiles[existing].avatarUrl.empty() && !avatarUrl.empty())
+					profiles[existing].avatarUrl = avatarUrl;
+				if (isDefault)
+					profiles[existing].isDefault = true;
+			}
+		}
+		for (Json* c = node->child; c; c = c->next)
+			CollectProfiles(c, profiles);
+	} else if (node->type == JSON_ARRAY) {
+		for (Json* c = node->child; c; c = c->next)
+			CollectProfiles(c, profiles);
 	}
 }
 
@@ -1377,6 +1454,38 @@ bool LunaParseProfileId(const std::string& body, std::string& profileId) {
 	return !profileId.empty();
 }
 
+bool LunaParseProfiles(const std::string& body, std::vector<LunaProfile>& profiles) {
+	profiles.clear();
+	Json* root = JsonParse(body);
+	if (!root)
+		return false;
+	DecodeEmbeddedJson(root);
+	CollectProfiles(root, profiles);
+	JsonFree(root);
+	return !profiles.empty();
+}
+
+bool LunaSelectProfile(LunaAccount& account, const std::string& profileId, std::string& error) {
+	if (profileId.empty()) {
+		error = "empty profileId";
+		return false;
+	}
+	HttpResponse loginResponse;
+	std::string loginBody = "{\"profileId\":" + JsonQuote(profileId) + "}";
+	if (!ProxyCall(account, "player/playerLogin", loginBody, loginResponse, error))
+		return false;
+	std::string token;
+	if (!LunaParseProfileLogin(loginResponse.body, token)) {
+		error = "invalid player/playerLogin response";
+		return false;
+	}
+	account.profileId = profileId;
+	account.selectedProfileId = profileId;
+	account.profileToken = token;
+	Log("Luna profile selected: %s", profileId.c_str());
+	return true;
+}
+
 bool LunaParseProfileLogin(const std::string& body, std::string& profileToken) {
 	Json* root = JsonParse(body);
 	if (!root || root->type != JSON_OBJECT) {
@@ -1780,28 +1889,61 @@ bool LunaSignIn(LunaAccount& account, std::string& error, bool* authRejected) {
 	}
 
 	// Profile selection (best effort: catalog still works without a profile token).
+	account.profiles.clear();
 	if (!account.profilePageId.empty()) {
 		std::string pageCtx = "{\"pageId\":" + JsonQuote(account.profilePageId) +
 			",\"pageType\":" + JsonQuote(account.profilePageType) + "}";
 		std::string pageBody, pageError;
-		if (GetPage(account, pageCtx, "", pageBody, pageError))
-			LunaParseProfileId(pageBody, account.profileId);
-		else
+		if (GetPage(account, pageCtx, "", pageBody, pageError)) {
+			LunaParseProfiles(pageBody, account.profiles);
+			if (account.profiles.empty())
+				LunaParseProfileId(pageBody, account.profileId);
+		} else {
 			Log("Luna profile page failed: %s", pageError.c_str());
+		}
 	}
-	if (!account.profileId.empty()) {
-		HttpResponse loginResponse;
+	if (account.profiles.empty()) {
+		LunaProfile fallback;
+		fallback.id = account.profileId;
+		fallback.name = account.customerName.empty() ? "Player 1" : account.customerName;
+		fallback.isDefault = true;
+		account.profiles.push_back(fallback);
+	}
+	std::string targetProfileId;
+	if (!account.selectedProfileId.empty()) {
+		for (size_t i = 0; i < account.profiles.size(); i++) {
+			if (account.profiles[i].id == account.selectedProfileId) {
+				targetProfileId = account.profiles[i].id;
+				break;
+			}
+		}
+	}
+	if (targetProfileId.empty()) {
+		for (size_t i = 0; i < account.profiles.size(); i++) {
+			if (account.profiles[i].isDefault && !account.profiles[i].id.empty()) {
+				targetProfileId = account.profiles[i].id;
+				break;
+			}
+		}
+	}
+	if (targetProfileId.empty()) {
+		for (size_t i = 0; i < account.profiles.size(); i++) {
+			if (!account.profiles[i].id.empty()) {
+				targetProfileId = account.profiles[i].id;
+				break;
+			}
+		}
+	}
+	if (!targetProfileId.empty()) {
 		std::string loginError;
-		std::string loginBody = "{\"profileId\":" + JsonQuote(account.profileId) + "}";
-		if (ProxyCall(account, "player/playerLogin", loginBody, loginResponse, loginError))
-			LunaParseProfileLogin(loginResponse.body, account.profileToken);
-		else
+		if (!LunaSelectProfile(account, targetProfileId, loginError))
 			Log("Luna profile login failed: %s", loginError.c_str());
 	}
 
-	Log("Luna signed in: regions=%u features=%u profile=%s",
+	Log("Luna signed in: regions=%u features=%u profiles=%u profile=%s",
 		(unsigned)account.regions.size(),
 		(unsigned)account.protocolFeatures.size(),
+		(unsigned)account.profiles.size(),
 		account.profileToken.empty() ? "none" : "ok");
 	return true;
 }

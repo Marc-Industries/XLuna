@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "settings.h"
 #include <math.h>
 #include <string.h>
 
@@ -38,6 +39,7 @@ const DWORD BACK_HINT_DELAY_MS = 250;  // avoid flashing progress on quick Back 
 CRITICAL_SECTION lock;
 bool lockReady;
 OverlayView view;
+StreamDebugStats streamDebugStats;
 DWORD backHoldStart = 0;
 bool backHoldLatched = false;
 
@@ -200,7 +202,13 @@ void OverlayReset(int streamWidth, int streamHeight) {
 		lockReady = true;
 	}
 	EnterCriticalSection(&lock);
+	OverlayDebugFlags savedDebug = view.debug;
 	memset(&view, 0, sizeof(view));
+	view.debug = savedDebug;
+	memset(&streamDebugStats, 0, sizeof(streamDebugStats));
+	streamDebugStats.rttMs = -1.0f;
+	streamDebugStats.decodeAvgMs = -1.0f;
+	streamDebugStats.decodeMaxMs = -1.0f;
 	LeaveCriticalSection(&lock);
 	width = streamWidth;
 	height = streamHeight;
@@ -218,10 +226,12 @@ void OverlaySetCursorModeWithSink(bool enabled, const OverlayInputSink& sink) {
 	EnterCriticalSection(&lock);
 	OverlayView v = view;
 	LeaveCriticalSection(&lock);
-	if (v.cursor == enabled && !v.menu && !v.keyboard && !v.confirmExit)
+	if (v.cursor == enabled && !v.menu && !v.debugMenu && !v.keyboard && !v.confirmExit)
 		return;
 	ReleaseAll(sink);
 	v.menu = false;
+	v.debugMenu = false;
+	v.debugRow = 0;
 	v.keyboard = false;
 	v.confirmExit = false;
 	v.cursor = enabled;
@@ -257,7 +267,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	lastMove = now;
 
 	WORD buttons = pad.wButtons;
-	bool menuNavigation = v.menu || v.keyboard || v.confirmExit;
+	bool menuNavigation = v.menu || v.debugMenu || v.keyboard || v.confirmExit;
 	if (menuNavigation) {
 		if (pad.sThumbLY > MENU_STICK)
 			buttons |= XINPUT_GAMEPAD_DPAD_UP;
@@ -298,12 +308,14 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	} else {
 		v.backHoldProgress = 0.0f;
 	}
-	bool wasGamepad = !v.menu && !v.cursor && !v.keyboard && !v.confirmExit;
+	bool wasGamepad = !v.menu && !v.debugMenu && !v.cursor && !v.keyboard && !v.confirmExit;
 
 	if (menuTogglePressed) {
 		ReleaseAll(sink);
 		v.menu = !v.menu && !v.confirmExit;
 		v.menuRow = 0;
+		v.debugMenu = false;
+		v.debugRow = 0;
 		v.confirmExit = false;
 		v.backHoldProgress = 0.0f;
 		swallow = pad.wButtons;
@@ -322,34 +334,82 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 			v.confirmExit = false;
 			swallow = pad.wButtons;
 		}
+	} else if (v.debugMenu) {
+		if (pressed & XINPUT_GAMEPAD_DPAD_UP)
+			v.debugRow = (v.debugRow + DEBUG_ROWS - 1) % DEBUG_ROWS;
+		if (pressed & XINPUT_GAMEPAD_DPAD_DOWN)
+			v.debugRow = (v.debugRow + 1) % DEBUG_ROWS;
+		if (pressed & XINPUT_GAMEPAD_A) {
+			switch (v.debugRow) {
+			case 0: v.debug.fps = !v.debug.fps; break;
+			case 1: v.debug.latency = !v.debug.latency; break;
+			case 2: v.debug.video = !v.debug.video; break;
+			case 3: v.debug.network = !v.debug.network; break;
+			case 4: v.debug.audio = !v.debug.audio; break;
+			case 5: {
+				bool enableAll = !v.debug.All();
+				v.debug.fps = enableAll;
+				v.debug.latency = enableAll;
+				v.debug.video = enableAll;
+				v.debug.network = enableAll;
+				v.debug.audio = enableAll;
+				break;
+			}
+			default: break;
+			}
+			Settings s = SettingsLoad();
+			s.dbgFps = v.debug.fps;
+			s.dbgLatency = v.debug.latency;
+			s.dbgVideo = v.debug.video;
+			s.dbgNetwork = v.debug.network;
+			s.dbgAudio = v.debug.audio;
+			SettingsSave(s);
+			swallow = pad.wButtons;
+		} else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_DPAD_LEFT)) {
+			v.debugMenu = false;
+			swallow = pad.wButtons;
+		}
 	} else if (v.menu) {
 		if (pressed & XINPUT_GAMEPAD_DPAD_UP)
 			v.menuRow = (v.menuRow + MENU_ROWS - 1) % MENU_ROWS;
 		if (pressed & XINPUT_GAMEPAD_DPAD_DOWN)
 			v.menuRow = (v.menuRow + 1) % MENU_ROWS;
-		if (pressed & XINPUT_GAMEPAD_A) {
+		if ((pressed & XINPUT_GAMEPAD_DPAD_RIGHT) && v.menuRow == 3) {
+			v.debugMenu = true;
+			v.debugRow = 0;
+			swallow = pad.wButtons;
+		} else if (pressed & XINPUT_GAMEPAD_A) {
 			if (v.menuRow == 1) {
 				v.cursor = !v.cursor;
 				v.cursorOnAt = Ms();
 				v.keyboard = false;
+				v.menu = false;
 				Log("Overlay: gamepad cursor %s", v.cursor ? "on" : "off");
 			} else if (v.menuRow == 2) {
 				v.keyboard = true;
 				v.keyRow = 1;
 				v.keyColumn = 0;
+				v.menu = false;
 			} else if (v.menuRow == 3) {
+				v.debugMenu = true;
+				v.debugRow = 0;
+			} else if (v.menuRow == 4) {
 				// Back to the games without ending the session: Continue playing resumes it, here or elsewhere
 				Log("Overlay: leave the game running");
 				g_leaveRunning = true;
 				g_quitRequested = true;
-			} else if (v.menuRow == 4) {
+				v.menu = false;
+			} else if (v.menuRow == 5) {
 				v.confirmExit = true;
 				v.confirmRow = 0;
+				v.menu = false;
+			} else {
+				v.menu = false;
 			}
-			v.menu = false;
 			swallow = pad.wButtons;
 		} else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) {
 			v.menu = false;
+			v.debugMenu = false;
 			swallow = pad.wButtons;
 		}
 	} else if (v.keyboard) {
@@ -406,7 +466,7 @@ void OverlayHandleWithSink(const XINPUT_GAMEPAD& pad, const OverlayInputSink& si
 	// The game's gamepad only gets the controller when nothing else has it, and not the buttons still held from a
 	// menu choice
 	memset(&toGame, 0, sizeof(toGame));
-	if (!v.menu && !v.cursor && !v.keyboard && !v.confirmExit && wasGamepad) {
+	if (!v.menu && !v.debugMenu && !v.cursor && !v.keyboard && !v.confirmExit && wasGamepad) {
 		toGame = pad;
 		toGame.wButtons &= ~(swallow & ~XINPUT_GAMEPAD_START);
 	}
@@ -436,6 +496,51 @@ OverlayView OverlayGetView() {
 	return copy;
 }
 
+OverlayDebugFlags OverlayGetDebugFlags() {
+	OverlayDebugFlags copy;
+	memset(&copy, 0, sizeof(copy));
+	if (!lockReady)
+		return copy;
+	EnterCriticalSection(&lock);
+	copy = view.debug;
+	LeaveCriticalSection(&lock);
+	return copy;
+}
+
+void OverlaySetDebugFlags(const OverlayDebugFlags& flags) {
+	if (!lockReady) {
+		InitializeCriticalSection(&lock);
+		lockReady = true;
+	}
+	EnterCriticalSection(&lock);
+	view.debug = flags;
+	LeaveCriticalSection(&lock);
+}
+
+void OverlaySetDebugStats(const StreamDebugStats& stats) {
+	if (!lockReady) {
+		InitializeCriticalSection(&lock);
+		lockReady = true;
+	}
+	EnterCriticalSection(&lock);
+	streamDebugStats = stats;
+	LeaveCriticalSection(&lock);
+}
+
+StreamDebugStats OverlayGetDebugStats() {
+	StreamDebugStats copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.rttMs = -1.0f;
+	copy.decodeAvgMs = -1.0f;
+	copy.decodeMaxMs = -1.0f;
+	if (!lockReady)
+		return copy;
+	EnterCriticalSection(&lock);
+	copy = streamDebugStats;
+	LeaveCriticalSection(&lock);
+	return copy;
+}
+
 const char* OverlayKeyLabel(int row, int column, bool shift) {
 	static char text[2];
 	Special special = SpecialAt(row, column);
@@ -450,8 +555,21 @@ const char* OverlayMenuLabel(int row, const OverlayView& v) {
 	switch (row) {
 	case 1: return "Mouse cursor";
 	case 2: return "Keyboard";
-	case 3: return "Leave game running";
-	case 4: return "Exit game";
+	case 3: return "Debug";
+	case 4: return "Leave game running";
+	case 5: return "Exit game";
 	default: return "Back to game";
+	}
+}
+
+const char* OverlayDebugLabel(int row) {
+	switch (row) {
+	case 0: return "FPS viewer";
+	case 1: return "Latency / RTT";
+	case 2: return "Video & decode";
+	case 3: return "Network stats";
+	case 4: return "Audio stats";
+	case 5: return "All debug info";
+	default: return "";
 	}
 }

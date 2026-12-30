@@ -36,6 +36,15 @@ struct LunaRegion {
 	LunaRegion() : latencyMs(-1) {}
 };
 
+struct LunaProfile {
+	std::string id;
+	std::string name;
+	std::string avatarUrl;
+	bool isDefault;
+
+	LunaProfile() : isDefault(false) {}
+};
+
 struct LunaAccount {
 	LunaMarket market;
 	std::string serial;          // 40-hex registration serial for Amazon MAP auth
@@ -44,6 +53,8 @@ struct LunaAccount {
 	std::string accessToken;     // from GET <origin>/token
 	std::string profileToken;    // from POST player/playerLogin
 	std::string profileId;
+	std::vector<LunaProfile> profiles;
+	std::string selectedProfileId;
 	std::string sessionId;       // x-amz-session-id (session-id cookie or 123-1234567-1234567)
 	std::string tdi;             // x-amz-tdi (UUID)
 	std::string customerName;
@@ -67,6 +78,7 @@ struct LunaGame {
 	std::string asin;
 	std::string title;
 	std::string pageUri;
+	std::string lastPlayed;   // Provider timestamp, empty when the API does not report one
 	std::string detailServiceToken;
 	std::string playServiceToken;
 	std::string imagePortrait;
@@ -163,6 +175,8 @@ bool LunaParseExchangeCookies(const std::string& body, const std::string& domain
 bool LunaParseAccessToken(const std::string& body, std::string& token, std::string& invalidReason);
 bool LunaParseAppConfig(const std::string& body, LunaAccount& account);
 bool LunaParseProfileId(const std::string& body, std::string& profileId);
+bool LunaParseProfiles(const std::string& body, std::vector<LunaProfile>& profiles);
+bool LunaSelectProfile(LunaAccount& account, const std::string& profileId, std::string& error);
 bool LunaParseProfileLogin(const std::string& body, std::string& profileToken);
 bool LunaParseShelves(const std::string& body, const std::string& fallbackTitle,
 	std::vector<LunaShelf>& shelves);
