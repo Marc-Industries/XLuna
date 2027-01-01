@@ -14,10 +14,8 @@ namespace {
 const char* LATEST = "https://api.github.com/repos/Marc-Industries/XLuna/releases/latest";
 // Release files only come from this repository's own downloads
 const char* DOWNLOADS = "https://github.com/Marc-Industries/XLuna/releases/download/";
-const char* CURRENT = "game:\\default.xex";
-const char* NEW_FILE = "game:\\default.xex.new";
-const char* OLD_FILE = "game:\\default.xex.old";
 const unsigned MAX_XEX = 16 * 1024 * 1024;
+const size_t MAX_IMAGE_NAME = 64;
 
 CRITICAL_SECTION lock;
 // Ready before anything asks, the UI included
@@ -27,6 +25,14 @@ UpdateState state = UPDATE_IDLE;
 std::string newer, assetUrl, assetDigest;
 unsigned assetSize;
 int shownPercent;
+char runningImageName[MAX_IMAGE_NAME] = "default.xex";
+
+std::string RunningImagePath(const char* suffix = nullptr) {
+	std::string path = std::string("game:\\") + runningImageName;
+	if (suffix)
+		path += suffix;
+	return path;
+}
 
 // "v0.1.12" or "0.1.12" as numbers; anything after the digits (a "-beta" suffix) is ignored
 void ParseVersion(const std::string& text, int parts[3]) {
@@ -170,6 +176,19 @@ void UpdateCheckStart() {
 	CloseHandle(thread);
 }
 
+void UpdateSetRunningImage(const char* filename) {
+	if (!filename)
+		return;
+	size_t length = strlen(filename);
+	if (length < 5 || length >= sizeof(runningImageName) ||
+		_stricmp(filename + length - 4, ".xex") != 0)
+		return;
+	for (size_t i = 0; i < length; i++)
+		if (filename[i] == '\\' || filename[i] == '/' || filename[i] == ':' || filename[i] == '|')
+			return;
+	memcpy(runningImageName, filename, length + 1);
+}
+
 UpdateState UpdateGetState() {
 	EnterCriticalSection(&lock);
 	UpdateState s = state;
@@ -196,9 +215,11 @@ bool UpdateInstall(std::string& error) {
 		error = "this release has no XEX to install";
 		return false;
 	}
-	// The app replaces the file the console started; under another name the new version wouldn't be the one launched
-	if (GetFileAttributesA(CURRENT) == (DWORD)-1) {
-		error = "XLuna isn't running as default.xex. Copy the update by hand instead";
+	std::string current = RunningImagePath();
+	std::string newFile = RunningImagePath(".new");
+	std::string oldFile = RunningImagePath(".old");
+	if (GetFileAttributesA(current.c_str()) == (DWORD)-1) {
+		error = "the XEX that started XLuna could not be found beside the app";
 		return false;
 	}
 	if (assetSize == 0 || assetSize > MAX_XEX || assetDigest.compare(0, 7, "sha256:") != 0) {
@@ -243,24 +264,25 @@ bool UpdateInstall(std::string& error) {
 		return false;
 	}
 	UiSetStatus("Installing the update");
-	if (!WriteFileString(NEW_FILE, response.body)) {
-		DeleteFileA(NEW_FILE);
+	if (!WriteFileString(newFile.c_str(), response.body)) {
+		DeleteFileA(newFile.c_str());
 		error = "saving it failed. Is the drive full?";
 		return false;
 	}
-	// This version stays as default.xex.old, to rename back if the new one misbehaves
-	DeleteFileA(OLD_FILE);
-	if (!MoveFileA(CURRENT, OLD_FILE)) {
-		DeleteFileA(NEW_FILE);
-		error = "default.xex couldn't be replaced";
+	// Keep the previous image under a sidecar name, regardless of the launcher's XEX filename.
+	DeleteFileA(oldFile.c_str());
+	if (!MoveFileA(current.c_str(), oldFile.c_str())) {
+		DeleteFileA(newFile.c_str());
+		error = "the running XEX couldn't be moved aside";
 		return false;
 	}
-	if (!MoveFileA(NEW_FILE, CURRENT)) {
-		MoveFileA(OLD_FILE, CURRENT);
-		DeleteFileA(NEW_FILE);
-		error = "the new default.xex couldn't be put in place";
+	if (!MoveFileA(newFile.c_str(), current.c_str())) {
+		MoveFileA(oldFile.c_str(), current.c_str());
+		DeleteFileA(newFile.c_str());
+		error = "the downloaded XEX couldn't be put in place";
 		return false;
 	}
-	Log("Update: v%s installed, the previous version is default.xex.old", newer.c_str());
+	Log("Update: v%s installed as %s, previous version saved as %s.old", newer.c_str(),
+		runningImageName, runningImageName);
 	return true;
 }

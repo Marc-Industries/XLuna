@@ -230,9 +230,9 @@ bool AppendPlaylist(const std::string& playlistUrl, const std::string& playlist,
 
 bool BuildHlsTracks(const std::string& masterUrl, const std::string& master, const std::string& masterFinalUrl,
 	std::string& videoData, std::string& audioData, bool preview, std::string& error) {
-	std::string variantUrl, audioUrl, audioGroup;
+	std::string variantUrl, fallbackVariantUrl, audioUrl, audioGroup, fallbackAudioGroup;
 	std::vector<std::pair<std::string, std::string> > audioGroups;
-	unsigned long bestBandwidth = 0xFFFFFFFFUL;
+	unsigned long fallbackBandwidth = 0xFFFFFFFFUL, bestBandwidth = 0;
 	size_t at = 0;
 	while (at < master.size()) {
 		size_t end = master.find('\n', at);
@@ -251,20 +251,44 @@ bool BuildHlsTracks(const std::string& masterUrl, const std::string& master, con
 				next++;
 			size_t uriEnd = master.find_first_of("\r\n", next);
 			std::string uri = master.substr(next, uriEnd == std::string::npos ? std::string::npos : uriEnd - next);
-			if (!uri.empty() && (variantUrl.empty() || (bandwidth && bandwidth < bestBandwidth))) {
-				variantUrl = ResolveRedirect(masterFinalUrl, uri);
-				if (variantUrl.empty()) {
+			if (!uri.empty()) {
+				std::string candidateUrl = ResolveRedirect(masterFinalUrl, uri);
+				if (candidateUrl.empty()) {
 					error = "Steam HLS master contains an invalid variant URL";
 					return false;
 				}
-				bestBandwidth = bandwidth ? bandwidth : bestBandwidth;
-				audioGroup = group;
+				if (fallbackVariantUrl.empty() || (bandwidth && bandwidth < fallbackBandwidth)) {
+					fallbackVariantUrl = candidateUrl;
+					fallbackBandwidth = bandwidth ? bandwidth : fallbackBandwidth;
+					fallbackAudioGroup = group;
+				}
+
+				std::string codecs = Attribute(line, "CODECS");
+				bool h264 = codecs.empty() || codecs.find("avc1") != std::string::npos ||
+					codecs.find("avc3") != std::string::npos;
+				bool compatible = h264 && bandwidth <= 2500000UL;
+				std::string resolution = Attribute(line, "RESOLUTION");
+				size_t separator = resolution.find_first_of("xX");
+				if (separator != std::string::npos) {
+					int width = atoi(resolution.substr(0, separator).c_str());
+					int height = atoi(resolution.substr(separator + 1).c_str());
+					compatible = compatible && width > 0 && height > 0 && width <= 1280 && height <= 720;
+				}
+				if (compatible && (variantUrl.empty() || bandwidth > bestBandwidth)) {
+					variantUrl = candidateUrl;
+					bestBandwidth = bandwidth;
+					audioGroup = group;
+				}
 			}
 		} else if (line.compare(0, 13, "#EXT-X-MEDIA:") == 0 && Attribute(line, "TYPE") == "AUDIO") {
 			std::string uri = Attribute(line, "URI");
 			if (!uri.empty())
 				audioGroups.push_back(std::make_pair(Attribute(line, "GROUP-ID"), uri));
 		}
+	}
+	if (variantUrl.empty()) {
+		variantUrl = fallbackVariantUrl;
+		audioGroup = fallbackAudioGroup;
 	}
 	for (size_t i = 0; i < audioGroups.size(); i++) {
 		if (!audioGroup.empty() && audioGroups[i].first == audioGroup) {

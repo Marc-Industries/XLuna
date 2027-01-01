@@ -105,12 +105,12 @@ MenuResult menuResult;
 const std::vector<Game>* lists[2];  // the library, all games
 bool allLoaded;
 
-enum Tab { TAB_HOME, TAB_RECENT, TAB_CATALOG, TAB_ALL, TAB_SETTINGS, TABS };
-const int NAVBAR_TABS = 4;  // Home, My Library, Catalog, All games (Settings is accessed from top-right gear)
-const char* const TAB_NAMES[NAVBAR_TABS] = { "Home", "La mia libreria", "Catalogo", "Tutti i giochi" };
+enum Tab { TAB_HOME, TAB_RECENT, TAB_ALL, TAB_SETTINGS, TABS };
+const int NAVBAR_TABS = 3;  // Home, My Library, All games (Settings is accessed from top-right gear)
+const char* const TAB_NAMES[NAVBAR_TABS] = { "Home", "La mia libreria", "Tutti i giochi" };
 enum Focus { FOCUS_TABS, FOCUS_TOP_GEAR, FOCUS_TOP_PROFILE, FOCUS_HERO, FOCUS_CONTENT,
 	FOCUS_SEARCH, FOCUS_KEYBOARD, FOCUS_DETAIL, FOCUS_DETAIL_SIMILAR, FOCUS_TRAILER, FOCUS_QUIT, FOCUS_CATEGORIES,
-	FOCUS_ROWS, FOCUS_UPDATE };
+	FOCUS_ROWS, FOCUS_UPDATE, FOCUS_ALL_FILTERS };
 int tab = TAB_HOME;
 int lastBrowseTab = TAB_HOME;
 Focus focus = FOCUS_CONTENT;
@@ -149,6 +149,7 @@ std::vector<int> matches[TABS];        // indexes into lists[i] that match query
 const std::vector<Game>* matchedList[TABS];
 size_t matchedSize[TABS];
 std::string matchedQuery[TABS];
+int matchedGenre[TABS];
 bool matchedOnce[TABS];
 int selected[TABS];
 
@@ -160,6 +161,30 @@ int catalogRow, catalogColumn[CATALOG_ROWS_MAX];
 std::vector<int> allAlphaOrder;
 const std::vector<Game>* allSortedList = nullptr;
 size_t allSortedSize = 0;
+bool allSidebarOpen = true;
+int allGenreFilter, allGenreFocus;
+
+struct AllGamesGenre {
+	const char* title;
+	const char* key1;
+	const char* key2;
+	const char* key3;
+};
+const AllGamesGenre ALL_GAMES_GENRES[] = {
+	{ "Tutti i giochi (A-Z)", nullptr, nullptr, nullptr },
+	{ "Azione", "ACTION ", "ACTIONADVENTURE ", "BEATEMUP " },
+	{ "Avventura", "ADVENTURE ", "POINTANDCLICK ", "VISUALNOVEL " },
+	{ "Sparatutto", "FIRSTPERSONSHOOTER ", "SHOOTER ", "TWINSTICKSHOOTER " },
+	{ "Corse & Guida", "RACING ", "DRIVING ", "VEHICLES " },
+	{ "Sports", "SPORTS ", "SPORT ", nullptr },
+	{ "Platform & Arcade", "PLATFORMER ", "ARCADE ", "RUNANDGUN " },
+	{ "Strategia & Puzzle", "STRATEGY ", "TACTICAL ", "PUZZLE " },
+	{ "GDR / RPG", "ROLEPLAYING ", "RPG ", "MMORPG " },
+	{ "Famiglia & Casual", "FAMILY ", "CASUAL ", "PARTY " },
+	{ "Indie & Retro", "INDIE ", "RETRO ", nullptr },
+	{ "Horror & Survival", "HORROR ", "SURVIVALHORROR ", "SURVIVAL " },
+};
+const int ALL_GAMES_GENRE_COUNT = sizeof(ALL_GAMES_GENRES) / sizeof(ALL_GAMES_GENRES[0]);
 
 // The search keyboard
 const char* const SEARCH_KEYS[4] = { "1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-:." };
@@ -789,6 +814,7 @@ std::string Lower(const std::string& s) {
 
 const std::vector<Game>* g_sortSource = nullptr;
 bool HasIdIn(const std::vector<std::string>& ids, const std::string& id);
+bool HasGenre(const Game& game, const char* name);
 void LoadMyLibrary();
 void RefreshMyLibraryGames() {
 	LoadMyLibrary();
@@ -820,15 +846,22 @@ const std::vector<int>& Matches(int tabIdx) {
 	}
 	size_t size = list ? list->size() : 0;
 	std::string needle = tabIdx == TAB_RECENT ? std::string() : Lower(query[tabIdx]);
-	if (!matchedOnce[tabIdx] || matchedList[tabIdx] != list || matchedSize[tabIdx] != size || matchedQuery[tabIdx] != needle) {
+	int genre = tabIdx == TAB_ALL ? allGenreFilter : 0;
+	if (!matchedOnce[tabIdx] || matchedList[tabIdx] != list || matchedSize[tabIdx] != size ||
+		matchedQuery[tabIdx] != needle || matchedGenre[tabIdx] != genre) {
 		matchedOnce[tabIdx] = true;
 		matchedList[tabIdx] = list;
 		matchedSize[tabIdx] = size;
 		matchedQuery[tabIdx] = needle;
+		matchedGenre[tabIdx] = genre;
 		matches[tabIdx].clear();
 		for (size_t g = 0; g < size; g++) {
 			const Game& game = (*list)[g];
 			bool match = needle.empty() || Lower(game.title).find(needle) != std::string::npos;
+			if (match && genre > 0) {
+				const AllGamesGenre& filter = ALL_GAMES_GENRES[genre];
+				match = HasGenre(game, filter.key1) || HasGenre(game, filter.key2) || HasGenre(game, filter.key3);
+			}
 			if (match)
 				matches[tabIdx].push_back((int)g);
 		}
@@ -943,15 +976,45 @@ void DrawAlphabetRail(const std::string& activeTitle, int selIdx, int total) {
 	}
 }
 
+void DrawAllGamesSidebar() {
+	if (!allSidebarOpen) {
+		Shape(Box(36, 410, 54, 118, Alpha(SURFACE, 0.94f), 14).Outline(1.5f, ACCENT));
+		TextMiddle(36, 442, 54, LABEL_BOLD, "\xE2\x80\xBA", ACCENT);
+		TextMiddle(36, 490, 54, CHIP, "X", MUTED);
+		return;
+	}
+
+	const float x = 40, y = 220, w = 344, h = 740;
+	Shape(Box(x, y + 10, w, h, 0x66000000, 18).Soft(32));
+	Shape(Box(x, y, w, h, 0, 18).Vertical(SURFACE, Alpha(SURFACE2, 0.88f)).Outline(1.4f, LINE));
+	Text(x + 24, y + 20, CAPS, "CATEGORIES", MUTED, 2);
+	TextRight(x + w - 24, y + 22, CHIP, "X  HIDE", DIM);
+	for (int i = 0; i < ALL_GAMES_GENRE_COUNT; i++) {
+		float rowY = y + 56 + i * 54.0f;
+		bool selectedFilter = i == allGenreFilter;
+		bool focused = i == allGenreFocus && focus == FOCUS_ALL_FILTERS;
+		if (selectedFilter || focused) {
+			Shape(Box(x + 12, rowY, w - 24, 46, selectedFilter ? Alpha(ACCENT, 0.16f) : Alpha(SURFACE2, 0.75f), 11)
+				.Outline(focused ? 2.0f : 1.2f, selectedFilter ? ACCENT : LINE));
+			if (selectedFilter)
+				Rect(x + 16, rowY + 10, 4, 26, ACCENT, 2);
+		}
+		Text(x + 30, rowY + 10, focused || selectedFilter ? LABEL_BOLD : LABEL,
+			UiText(ALL_GAMES_GENRES[i].title, settings.language.c_str()),
+			focused || selectedFilter ? TEXT : MUTED);
+	}
+}
+
 void DrawGrid(int tabIdx) {
 	const std::vector<int>& found = Matches(tabIdx);
 	const std::vector<Game>& list = *MatchList(tabIdx);
 	int count = (int)found.size();
 	int sel = selected[tabIdx];
+	bool allGames = tabIdx == TAB_ALL;
+	float gridX = allGames && allSidebarOpen ? 430.0f : GRID_X;
 
-	// Leave space on the right for the A-Z alphabet rail in All games
-	const float tileW = (tabIdx == TAB_ALL) ? 314.0f : TILE_W;
-	const float tileGap = (tabIdx == TAB_ALL) ? 24.0f : TILE_GAP;
+	const float tileW = allGames ? (allSidebarOpen ? 270.0f : 314.0f) : TILE_W;
+	const float tileGap = allGames ? (allSidebarOpen ? 14.0f : 24.0f) : TILE_GAP;
 	const float rowStep = TILE_H + 36.0f;
 
 	int selRow = sel / COLUMNS, rows = (count + COLUMNS - 1) / COLUMNS;
@@ -962,14 +1025,15 @@ void DrawGrid(int tabIdx) {
 	float scroll = gridScroll.value;
 	int firstRow = (int)(scroll / rowStep);
 	if (count)
-		FocusGlow(GRID_X + (sel % COLUMNS) * (tileW + tileGap), GRID_Y + selRow * rowStep - scroll,
+		FocusGlow(gridX + (sel % COLUMNS) * (tileW + tileGap), GRID_Y + selRow * rowStep - scroll,
 			focus == FOCUS_CONTENT, tileW, TILE_H);
 	for (int row = firstRow; row < firstRow + 7 && row < rows; row++)
 		for (int column = 0; column < COLUMNS; column++) {
 			int index = row * COLUMNS + column;
 			if (index >= count)
 				break;
-			TileEx(list[found[index]], GRID_X + column * (tileW + tileGap), GRID_Y + row * rowStep - scroll, tileW, TILE_H);
+			TileEx(list[found[index]], gridX + column * (tileW + tileGap), GRID_Y + row * rowStep - scroll,
+				tileW, TILE_H);
 		}
 	if (count && focus == FOCUS_CONTENT)
 		Prefetch(&list[found[sel]]);
@@ -995,14 +1059,17 @@ void DrawGrid(int tabIdx) {
 	char countText[48];
 	_snprintf(countText, sizeof(countText), "%d gioch%s", count, count == 1 ? "o" : "i");
 	countText[sizeof(countText) - 1] = 0;
-	float end = Text(96, 134, H2, UiText(tabIdx == TAB_RECENT ? "La mia libreria" : "Tutti i giochi (A-Z)",
+	float headerX = allGames && allSidebarOpen ? 430.0f : 96.0f;
+	float end = Text(headerX, 134, H2, UiText(tabIdx == TAB_RECENT ? "La mia libreria" : "Tutti i giochi (A-Z)",
 		settings.language.c_str()), TEXT);
 	Text(end + 22, 144, BODY, countText, DIM);
 	if (tabIdx == TAB_ALL)
 		SearchField(tabIdx, 1224, 126, 600);
 
-	if (tabIdx == TAB_ALL)
+	if (allGames) {
+		DrawAllGamesSidebar();
 		DrawAlphabetRail(count ? list[found[sel]].title : std::string(), sel, count);
+	}
 }
 
 // ---- Home ----
@@ -2221,7 +2288,7 @@ const char* RowNote(SettingsRowId row) {
 			return "Turn on Check for updates to look for new versions.";
 		if (UpdateInstallable())
 			return "Press A to download the new version from GitHub and restart. Your login and settings stay, and "
-				"this version is kept as default.xex.old.";
+				"this version is kept beside the executable as an .old backup.";
 		if (!UpdateAvailable().empty())
 			return "This release can't be installed from here: scan the code on the left to download it.";
 		if (UpdateGetState() == UPDATE_FAILED)
@@ -2267,7 +2334,7 @@ void DrawSettingsTip(float px, float pw, float y, const char* text, DWORD color 
 }
 
 void SettingsRow(SettingsRowId row, float y, bool on) {
-	const float x = 448, w = 816, h = 68;
+	const float x = 96, w = 1168, h = 68;
 	bool isDanger = (row == ROW_SIGN_OUT);
 	DWORD accentColor = isDanger ? DANGER : ACCENT;
 	if (on) {
@@ -2366,60 +2433,45 @@ void DrawSettings() {
 	bool inRows = focus == FOCUS_ROWS;
 	bool categoriesFocused = focus == FOCUS_CATEGORIES;
 
-	// Header
 	Text(96, 132, H1, UiText("Settings", settings.language.c_str()), TEXT);
-	Text(98, 204, LABEL, inRows ? UiText("Changes apply to the next game you start", settings.language.c_str())
-		: UiText("Choose a category, then press A", settings.language.c_str()),
-		MUTED);
-	Rect(96, 252, 1728, 1.5f, Alpha(LINE, 0.65f));
+	Text(98, 204, LABEL, UiText("Choose a category to change its settings", settings.language.c_str()), MUTED);
 
-	// Left navigation sidebar card
-	const float sx = 96, sy = 276, sw = 320, sh = 338;
-	Shape(Box(sx, sy + 10, sw, sh, 0x70000000, 16).Soft(32));
-	Shape(Box(sx, sy, sw, sh, 0, 16).Vertical(SURFACE2, SURFACE).Outline(1.5f, Alpha(LINE, 0.88f)));
-	Text(sx + 26, sy + 22, CAPS, "CATEGORIES", DIM, 2);
-
-	static const char* const catSubs[SETTINGS_CATEGORIES] = {
-		"Quality, rate & region",
-		"Speed & picture quality",
-		"Profile, language & library",
-		"Updates, logging & proxy",
-	};
-	const float catStartY = sy + 58, catStep = 68, catH = 60;
-	categoryY.To(catStartY + settingsCategory * catStep, 20);
-	if (categoriesFocused)
-		Shape(Box(sx + 14, categoryY.value + 4, sw - 28, catH, Alpha(ACCENT, 0.14f), 12).Soft(18));
-	Shape(Box(sx + 14, categoryY.value, sw - 28, catH, 0, 12)
-		.Horizontal(categoriesFocused ? 0xFF1E2D1C : Alpha(SURFACE2, 0.78f), categoriesFocused ? 0xFF171C22 : Alpha(SURFACE, 0.65f))
-		.Outline(categoriesFocused ? 2.0f : 1.2f, categoriesFocused ? ACCENT : Alpha(ACCENT, 0.48f)));
-	Shape(Box(sx + 20, categoryY.value + 15, 4, catH - 30, 0, 2).Vertical(ACCENT, TEAL));
-
+	const float navX = 96, navY = 232, navW = 1728, navH = 42;
+	Shape(Box(navX, navY, navW, navH, 0, 13).Vertical(SURFACE2, SURFACE).Outline(1.2f, LINE));
+	float catW = (navW - 16.0f) / SETTINGS_CATEGORIES;
 	for (int i = 0; i < SETTINGS_CATEGORIES; i++) {
+		float cx = navX + 4 + i * catW, cw = catW - 4;
 		bool on = i == settingsCategory;
-		float cy = catStartY + i * catStep;
-		Text(sx + 38, cy + 8, on ? LABEL_BOLD : LABEL, UiText(CATEGORIES[i], settings.language.c_str()), on ? TEXT : MUTED);
-		Text(sx + 38, cy + 34, SMALL, UiText(catSubs[i], settings.language.c_str()), on ? MUTED : DIM);
-		char cnt[16];
-		_snprintf(cnt, sizeof(cnt), "%d", CategoryRowCount(i));
-		cnt[sizeof(cnt) - 1] = 0;
-		float cw = TextWidth(CHIP, cnt) + 18;
-		float cx = sx + sw - 28 - cw;
-		Shape(Box(cx, cy + 18, cw, 24, on ? Alpha(ACCENT, 0.22f) : Alpha(SURFACE2, 0.7f), 12)
-			.Outline(1.0f, on ? Alpha(ACCENT, 0.6f) : Alpha(LINE, 0.65f)));
-		TextMiddle(cx, cy + 30, cw, CHIP, cnt, on ? ACCENT : DIM);
+		bool selectedTab = on && categoriesFocused;
+		if (selectedTab)
+			Shape(Box(cx, navY + 3, cw, navH - 6, 0, 10).Horizontal(ACCENT, ACCENT));
+		else if (on)
+			Shape(Box(cx, navY + 3, cw, navH - 6, 0, 10).Horizontal(Alpha(ACCENT, 0.23f), Alpha(ACCENT, 0.12f))
+				.Outline(1.0f, Alpha(ACCENT, 0.6f)));
+		else
+			Shape(Box(cx, navY + 3, cw, navH - 6, 0, 10).Vertical(SURFACE2, Alpha(SURFACE, 0.7f)));
+		Text(cx + 18, navY + 12, selectedTab ? LABEL_BOLD : LABEL,
+			UiText(CATEGORIES[i], settings.language.c_str()), on ? TEXT : MUTED);
+		char count[16];
+		_snprintf(count, sizeof(count), "%d", CategoryRowCount(i));
+		count[sizeof(count) - 1] = 0;
+		float badgeW = TextWidth(CHIP, count) + 18;
+		float badgeX = cx + cw - badgeW - 14;
+		Shape(Box(badgeX, navY + 10, badgeW, 22, on ? Alpha(ACCENT, 0.24f) : Alpha(SURFACE2, 0.8f), 11)
+			.Outline(1.0f, on ? Alpha(ACCENT, 0.55f) : Alpha(LINE, 0.65f)));
+		TextMiddle(badgeX, navY + 21, badgeW, CHIP, count, on ? TEXT : DIM);
 	}
 
-	// Middle row list (dimmed gently until opened)
-	SetOpacity(inRows ? 1.0f : 0.62f);
-	Text(448, 278, H2, UiText(CATEGORIES[settingsCategory], settings.language.c_str()), ACCENT);
+	Shape(Box(96, 282, 1168, 678, 0, 18).Vertical(SURFACE2, SURFACE).Outline(1.5f, Alpha(LINE, 0.9f)));
+	Text(128, 312, H2, UiText(CATEGORIES[settingsCategory], settings.language.c_str()), ACCENT);
 	char optCount[32];
 	int catTotal = CategoryRowCount(settingsCategory);
 	_snprintf(optCount, sizeof(optCount), "%d setting%s", catTotal, catTotal == 1 ? "" : "s");
 	optCount[sizeof(optCount) - 1] = 0;
-	TextRight(1264, 282, SMALL, optCount, DIM);
-	Rect(448, 310, 816, 1.0f, Alpha(LINE, 0.55f));
+	TextRight(1232, 318, SMALL, optCount, DIM);
+	Rect(128, 352, 1104, 1.0f, Alpha(LINE, 0.55f));
 
-	float y = 326;
+	float y = 374;
 	bool developerStarted = false;
 	for (int i = 0; i < SETTINGS_ROWS; i++) {
 		SettingsRowId row = SETTINGS_ROW_IDS[i];
@@ -2432,12 +2484,12 @@ void DrawSettings() {
 			for (int j = 0; j < SETTINGS_ROWS; j++)
 				developerRows += DeveloperRow(SETTINGS_ROW_IDS[j]) ? 1 : 0;
 			float devH = developerRows * 80.0f + 58.0f;
-			Shape(Box(436, y, 840, devH, Alpha(0xFF1A1408, 0.55f), 16).Outline(1.8f, Alpha(WARN, 0.65f)));
-			Shape(Box(436, y + 1, 840, 44, 0, 14).Vertical(Alpha(WARN, 0.14f), 0x00000000));
-			Text(460, y + 15, CAPS, "DEVELOPER", WARN, 3);
+			Shape(Box(96, y, 1168, devH, Alpha(0xFF1A1408, 0.55f), 16).Outline(1.8f, Alpha(WARN, 0.65f)));
+			Shape(Box(96, y + 1, 1168, 44, 0, 14).Vertical(Alpha(WARN, 0.14f), 0x00000000));
+			Text(120, y + 15, CAPS, "DEVELOPER", WARN, 3);
 			float bw = TextWidth(CHIP, "Debug builds only") + 24;
-			Shape(Box(598, y + 11, bw, 24, PING_WARN_BG, 12).Outline(1.0f, Alpha(WARN, 0.65f)));
-			TextMiddle(598, y + 23, bw, CHIP, "Debug builds only", WARN);
+			Shape(Box(258, y + 11, bw, 24, PING_WARN_BG, 12).Outline(1.0f, Alpha(WARN, 0.65f)));
+			TextMiddle(258, y + 23, bw, CHIP, "Debug builds only", WARN);
 			y += 48;
 		}
 		SettingsRow(row, y, inRows && i == settingsRow);
@@ -2449,8 +2501,10 @@ void DrawSettings() {
 	const float px = 1296, py = 282, pw = 528, ph = 678;
 	DWORD cardAccent = ACCENT;
 	DWORD cardAccentEnd = TEAL;
-	if (inRows) {
-		SettingsRowId current = SETTINGS_ROW_IDS[settingsRow];
+	if (tab == TAB_SETTINGS) {
+		SettingsRowId current = inRows ? SETTINGS_ROW_IDS[settingsRow] : ROW_PING;
+		if (current != ROW_SERVER && current != ROW_PING)
+			current = ROW_SERVER;
 		if (current == ROW_SIGN_OUT) {
 			cardAccent = DANGER;
 			cardAccentEnd = Alpha(DANGER, 0.45f);
@@ -2471,8 +2525,10 @@ void DrawSettings() {
 	Shape(Box(px + 2, py + 2, pw - 4, 150, 0, 16).Vertical(Alpha(cardAccent, 0.12f), 0x00000000));
 	Shape(Box(px + 24, py + 1, pw - 48, 4, 0, 2).Horizontal(cardAccent, cardAccentEnd));
 
-	if (inRows) {
-		SettingsRowId current = SETTINGS_ROW_IDS[settingsRow];
+	if (tab == TAB_SETTINGS) {
+		SettingsRowId current = inRows ? SETTINGS_ROW_IDS[settingsRow] : ROW_PING;
+		if (current != ROW_SERVER && current != ROW_PING)
+			current = ROW_SERVER;
 		if (current == ROW_SERVER || current == ROW_PING) {
 			ServerPingSnapshot snap = GetServerPingSnapshot();
 			std::string choice = ServerChoice();
@@ -2645,7 +2701,8 @@ void DrawSettings() {
 
 		DrawSettingsTip(px, pw, 876, "Press A to open this category", ACCENT, ACCENT_BG);
 	}
-	VersionInfo();
+	Circle(1667, 1018, 5, BRAND_GREEN);
+	TextRight(1824, 1010, SMALL, "XLuna v" XLUNA_VERSION, MUTED);
 }
 
 void QrTile(const char* url, float x, float y, float side);
@@ -2677,8 +2734,6 @@ void DrawBrowse() {
 	SetOpacity(contentFade.value);
 	if (tab == TAB_HOME)
 		DrawHome();
-	else if (tab == TAB_CATALOG)
-		DrawCatalog();
 	else if (tab == TAB_SETTINGS)
 		DrawSettings();
 	else if (lists[TabToList(tab)])
@@ -3606,10 +3661,15 @@ bool SwitchTab(int to) {
 		settings = SettingsLoad();
 		settingsRow = 0;
 		SyncServerPingCache(ServerChoice());
+		MaybeTriggerInitialServerPing();
 	}
-	if ((tab == TAB_ALL || tab == TAB_CATALOG) && !allLoaded) {
+	if (tab == TAB_ALL && !allLoaded) {
 		FinishMenu(MENU_LOAD_ALL);
 		return true;
+	}
+	if (tab == TAB_ALL) {
+		allGenreFocus = allGenreFilter;
+		focus = FOCUS_ALL_FILTERS;
 	}
 	return false;
 }
@@ -3620,20 +3680,13 @@ void EnterContent() {
 		return;
 	}
 	if (tab == TAB_RECENT || tab == TAB_ALL) {
+		if (tab == TAB_ALL && allSidebarOpen) {
+			allGenreFocus = allGenreFilter;
+			focus = FOCUS_ALL_FILTERS;
+			return;
+		}
 		focus = MatchList(tab) && !Matches(tab).empty()
 			? FOCUS_CONTENT : tab == TAB_ALL ? FOCUS_SEARCH : FOCUS_CONTENT;
-		return;
-	}
-	if (tab == TAB_CATALOG) {
-		focus = FOCUS_CONTENT;
-		RefreshCatalogShelves();
-		std::vector<const Game*> games;
-		const char* titleOut = nullptr;
-		for (int row = 0; row < (int)catalogShelves.size(); row++)
-			if (CatalogRow(row, games, titleOut)) {
-				catalogRow = row;
-				return;
-			}
 		return;
 	}
 	if (HeroGame()) {
@@ -3696,17 +3749,17 @@ void TabsInput(WORD pressed) {
 
 void SettingsInput(WORD pressed) {
 	if (focus == FOCUS_CATEGORIES) {
+		if (pressed & XINPUT_GAMEPAD_DPAD_LEFT)
+			settingsCategory = (settingsCategory + SETTINGS_CATEGORIES - 1) % SETTINGS_CATEGORIES;
+		if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT)
+			settingsCategory = (settingsCategory + 1) % SETTINGS_CATEGORIES;
 		if (pressed & XINPUT_GAMEPAD_DPAD_UP) {
-			if (settingsCategory == 0) {
-				tab = lastBrowseTab < NAVBAR_TABS ? lastBrowseTab : TAB_HOME;
-				focus = FOCUS_TOP_GEAR;
-			} else {
-				settingsCategory--;
-			}
+			tab = lastBrowseTab < NAVBAR_TABS ? lastBrowseTab : TAB_HOME;
+			focus = FOCUS_TOP_GEAR;
 		}
-		if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) && settingsCategory < SETTINGS_CATEGORIES - 1)
-			settingsCategory++;
-		if (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_RIGHT)) {
+		if (pressed & XINPUT_GAMEPAD_DPAD_DOWN)
+			focus = FOCUS_ROWS;
+		if (pressed & XINPUT_GAMEPAD_A) {
 			focus = FOCUS_ROWS;
 			for (int i = 0; i < SETTINGS_ROWS; i++)
 				if (CategoryOf(SETTINGS_ROW_IDS[i]) == settingsCategory) {
@@ -3715,6 +3768,13 @@ void SettingsInput(WORD pressed) {
 				}
 			if (settingsCategory == 0)
 				MaybeTriggerInitialServerPing();
+		}
+		if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) && focus == FOCUS_ROWS) {
+			for (int i = 0; i < SETTINGS_ROWS; i++)
+				if (CategoryOf(SETTINGS_ROW_IDS[i]) == settingsCategory) {
+					settingsRow = i;
+					break;
+				}
 		}
 		if (pressed & XINPUT_GAMEPAD_B) {
 			tab = lastBrowseTab < NAVBAR_TABS ? lastBrowseTab : TAB_HOME;
@@ -3889,9 +3949,26 @@ void GridInput(int tabIdx, WORD pressed) {
 	const std::vector<int>& found = Matches(tabIdx);
 	int count = (int)found.size();
 	int& sel = selected[tabIdx];
+	if (tabIdx == TAB_ALL && focus == FOCUS_ALL_FILTERS) {
+		if (pressed & XINPUT_GAMEPAD_DPAD_UP)
+			allGenreFocus = (allGenreFocus + ALL_GAMES_GENRE_COUNT - 1) % ALL_GAMES_GENRE_COUNT;
+		if (pressed & XINPUT_GAMEPAD_DPAD_DOWN)
+			allGenreFocus = (allGenreFocus + 1) % ALL_GAMES_GENRE_COUNT;
+		if (pressed & XINPUT_GAMEPAD_A) {
+			allGenreFilter = allGenreFocus;
+			selected[tabIdx] = 0;
+			if (!Matches(tabIdx).empty())
+				focus = FOCUS_CONTENT;
+		}
+		if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT)
+			focus = count ? FOCUS_CONTENT : FOCUS_SEARCH;
+		if (pressed & XINPUT_GAMEPAD_B)
+			focus = FOCUS_TABS;
+		return;
+	}
 	if (focus == FOCUS_SEARCH) {
 		if (pressed & XINPUT_GAMEPAD_DPAD_UP)
-			focus = FOCUS_TABS;
+			focus = tabIdx == TAB_ALL && allSidebarOpen ? FOCUS_ALL_FILTERS : FOCUS_TABS;
 		if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) && count)
 			focus = FOCUS_CONTENT;
 		if (pressed & XINPUT_GAMEPAD_A)
@@ -3900,12 +3977,14 @@ void GridInput(int tabIdx, WORD pressed) {
 	}
 	if (!count) {
 		if (tabIdx == TAB_ALL)
-			focus = FOCUS_SEARCH;
+			focus = allSidebarOpen ? FOCUS_ALL_FILTERS : FOCUS_SEARCH;
 		else if (pressed & XINPUT_GAMEPAD_DPAD_UP)
 			focus = FOCUS_TABS;
 		return;
 	}
-	if (pressed & XINPUT_GAMEPAD_DPAD_LEFT)
+	if ((pressed & XINPUT_GAMEPAD_DPAD_LEFT) && tabIdx == TAB_ALL && allSidebarOpen && sel % COLUMNS == 0)
+		focus = FOCUS_ALL_FILTERS;
+	else if (pressed & XINPUT_GAMEPAD_DPAD_LEFT)
 		sel = sel == 0 ? count - 1 : sel - 1;
 	if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT)
 		sel = sel == count - 1 ? 0 : sel + 1;
@@ -4155,8 +4234,28 @@ void BrowseInput(WORD pressed) {
 		KeyboardInput(tab, pressed);
 		return;
 	}
+	if (tab == TAB_ALL && (pressed & XINPUT_GAMEPAD_X) && focus != FOCUS_KEYBOARD) {
+		allSidebarOpen = !allSidebarOpen;
+		if (allSidebarOpen) {
+			allGenreFocus = allGenreFilter;
+			focus = FOCUS_ALL_FILTERS;
+		} else if (Matches(TAB_ALL).empty()) {
+			focus = FOCUS_SEARCH;
+		} else if (focus == FOCUS_ALL_FILTERS) {
+			focus = FOCUS_CONTENT;
+		}
+		return;
+	}
 	// LB and RB change navbar tabs from anywhere, START opens Settings, Back asks about quitting
 	if (pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
+		if (tab == TAB_SETTINGS) {
+			if (focus == FOCUS_ROWS)
+				SaveSettings();
+			int step = (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1 : -1;
+			settingsCategory = (settingsCategory + step + SETTINGS_CATEGORIES) % SETTINGS_CATEGORIES;
+			focus = FOCUS_CATEGORIES;
+			return;
+		}
 		if (focus == FOCUS_ROWS)
 			SaveSettings();
 		focus = FOCUS_TABS;
@@ -4185,10 +4284,10 @@ void BrowseInput(WORD pressed) {
 		TabsInput(pressed);
 	} else if (focus == FOCUS_CATEGORIES || focus == FOCUS_ROWS) {
 		SettingsInput(pressed);
+	} else if (focus == FOCUS_ALL_FILTERS) {
+		GridInput(TAB_ALL, pressed);
 	} else if (tab == TAB_HOME) {
 		HomeInput(pressed);
-	} else if (tab == TAB_CATALOG) {
-		CatalogInput(pressed);
 	} else if ((tab == TAB_RECENT || tab == TAB_ALL) && lists[TabToList(tab)]) {
 		if ((pressed & XINPUT_GAMEPAD_B) && focus == FOCUS_SEARCH && !query[tab].empty())
 			query[tab].clear();
@@ -4514,7 +4613,7 @@ void UpdateTrailerPreview() {
 		trailerPreviewGame = wantedGame->appId;
 		trailerPreviewUrl = wantedGame->trailerHlsUrl.empty() ? wantedGame->trailerUrl : wantedGame->trailerHlsUrl;
 		trailerPreviewFallback = wantedGame->trailerHlsUrl.empty() ? "" : wantedGame->trailerUrl;
-		trailerPreviewAt = Ms() + 1500;
+		trailerPreviewAt = Ms() + 700;
 		trailerPreviewStarted = false;
 	}
 	if (!trailerPreviewStarted && (LONG)(Ms() - trailerPreviewAt) >= 0) {
@@ -4884,7 +4983,7 @@ MenuResult UiChooseGame(const std::vector<Game>* library, const std::vector<Game
 			focus = FOCUS_CONTENT;
 		}
 	}
-	if ((tab == TAB_ALL || tab == TAB_CATALOG) && !loaded) {
+	if (tab == TAB_ALL && !loaded) {
 		result.action = MENU_LOAD_ALL;
 		return result;
 	}

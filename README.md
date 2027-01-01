@@ -18,7 +18,7 @@ XLuna is a native Amazon Luna cloud-gaming client for modded Xbox 360 consoles, 
   - SCTP/DCEP data channels: `inputChannel` (stream 1, unordered, partial-reliable with 0 retransmits) and `clientMessageChannel` (stream 3, reliable, ordered)
 - **Protobuf data-channel protocol:** Encodes and parses session hello, display request, client info, ping, input-ready, gamepad connection and state reports with loss-tolerant repeats, relative/absolute mouse motion, mouse wheel and buttons, DOM keyboard events, pointer-mode acknowledgements, cursor image metadata, controller rumble (`XInputSetState`), and 16-byte server message header framing.
 - **Video and audio playback:** Software H.264 decoding via FFmpeg 1.2 with hand-written Xbox 360 VMX128 acceleration (`vmx/*.c`) and multi-threaded slice decoding, plus stereo Opus 1.5.2 audio playback through XAudio2.
-- **Netflix-style interface:** A featured Home hero, horizontal game rows, a categorized catalog, dedicated game detail pages, and an account-aware My Library.
+- **Netflix-style interface:** A featured Home hero, horizontal game rows, genre-filterable All Games, dedicated game detail pages, and an account-aware My Library.
 - **Trailer previews:** Optional HLS/MP4 previews on Home and game pages use a separate decoder path from game streaming. Automatic previews can be disabled in Settings; manually selected trailers remain available.
 - **Native Direct3D 9 interface & overlay:** Custom UI with embedded Outfit and Space Grotesk fonts, selectable English, Portuguese, Spanish, Polish, Italian, and German text, persistent settings (`game:\settings.txt`), in-game mouse cursor mode and on-screen keyboard, detailed telemetry logging (`game:\XLuna.log` plus UDP broadcast on port `47555`), and optional GitHub Releases update checks.
 
@@ -87,7 +87,7 @@ The active backend is selected in `src/backend.cpp` (`ACTIVE_BACKEND = BACKEND_L
 1. Download `XLuna.xex` from the [Releases](../../releases) page.
 2. Copy `XLuna.xex` into a folder on your modded Xbox 360 (for example, `Hdd1:\Apps\XLuna\XLuna.xex`).
 3. Launch it directly or through your dashboard (DashLaunch, Aurora, etc.).
-   - Note: the built-in self-updater only swaps the executable when running as `default.xex`; otherwise update manually by replacing `XLuna.xex`.
+   - The built-in updater replaces the XEX currently running (including `XLuna.xex`) and keeps the previous file beside it with an `.old` suffix.
 4. Follow the on-screen sign-in instructions by visiting the displayed Amazon code URL (default: `https://www.amazon.it/code`) and entering the short code.
 5. Wait for the catalog to load, select a game, and start streaming.
 

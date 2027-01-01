@@ -5,6 +5,7 @@
 #include "http.h"
 #include "settings.h"
 #include "overlay.h"
+#include "update.h"
 #include <string.h>
 
 static volatile bool workerDone = false;
@@ -51,6 +52,8 @@ static DWORD WINAPI Worker(LPVOID) {
 
 void __cdecl main() {
 	LogInit();
+	const char* launchedFile = strrchr(ExLoadedImageName, '\\');
+	UpdateSetRunningImage(launchedFile ? launchedFile + 1 : ExLoadedImageName);
 	HttpInit();
 	if (!UiInit()) {
 		Log("Direct3D setup failed");
