@@ -2,7 +2,7 @@
 #include <string>
 
 // This build's version, the same as its release tag without the "v"
-#define XLUNA_VERSION "1.2.1"
+#define XLUNA_VERSION "1.2.2"
 // Where players download releases, shown when a newer one is out
 #define XLUNA_RELEASES "github.com/Marc-Industries/XLuna/releases"
 
